@@ -13,8 +13,14 @@ import React, { useEffect, useMemo, useRef, useState, useCallback } from 'react'
 export const XMIN = -2700;
 export const XMAX = 2110;
 export const SYN_COLOR = '#f8fafc';
-// État initial immuable du graphe (clic sur [ORIGINE]) : fenêtre pleine plage, zoom X, échelle Y auto
-export const INITIAL_VIEW_STATE = Object.freeze({ win: Object.freeze({ x0: XMIN, x1: XMAX }), zoomMode: 'x' });
+// État initial immuable du graphe (clic sur [TOUT]) : fenêtre 1900 -> aujourd'hui + marge droite ~2%
+// après MAINTENANT (ligne jaune et événements 2026 lisibles, non collés au bord)
+const NOW_YEAR0 = new Date().getFullYear() + new Date().getMonth() / 12;
+const SPAN0 = NOW_YEAR0 - 1900;
+export const INITIAL_VIEW_STATE = Object.freeze({
+  win: Object.freeze({ x0: 1900, x1: NOW_YEAR0 + 0.02 * SPAN0 }),
+  zoomMode: 'x',
+});
 const NOW_YEAR = new Date().getFullYear() + new Date().getMonth() / 12;
 
 const OW = 1000, OH = 400;   // viewBox oscilloscope
@@ -35,11 +41,14 @@ const pathFrom = pts => {
 };
 // arc plein de rayon r en (cx,cy) — un seul path regroupe tous les points cinétiques d'un brin
 const arcAt = (cx, cy, r) => `M ${(cx - r).toFixed(2)} ${cy.toFixed(2)} a ${r} ${r} 0 1 0 ${(2 * r).toFixed(2)} 0 a ${r} ${r} 0 1 0 ${(-2 * r).toFixed(2)} 0 Z `;
-const fmtYear = (y, step) => {
-  if (step >= 1) return String(Math.round(y));
-  if (step >= 1 / 12) return y.toFixed(2).replace(/0+$/, '').replace(/\.$/, '');
-  return y.toFixed(3);
+// ---- calendrier : année décimale -> Date UTC, et formats humains ----
+const MOIS = ['Janv', 'Févr', 'Mars', 'Avr', 'Mai', 'Juin', 'Juil', 'Août', 'Sept', 'Oct', 'Nov', 'Déc'];
+const MOIS_L = ['janv.', 'févr.', 'mars', 'avr.', 'mai', 'juin', 'juil.', 'août', 'sept.', 'oct.', 'nov.', 'déc.'];
+const decToDate = x => {
+  const y = Math.floor(x);
+  return new Date(Date.UTC(y, 0, 1) + (x - y) * 365.25 * 86400e3);
 };
+const fmtCal = x => { const d = decToDate(F(x) ?? 0); return `${d.getUTCDate()} ${MOIS_L[d.getUTCMonth()]} ${d.getUTCFullYear()}`; };
 const fmtVal = v => {
   if (!isFinite(v)) return '—';
   if (Math.abs(v) >= 1000) return (v / 1000).toFixed(1) + 'k';
@@ -136,8 +145,8 @@ const Seismograph = React.memo(function Seismograph({ allEvts, synPts, winPct, p
         <span className="text-[8.5px] uppercase tracking-widest text-zinc-500 mr-1">Sismographe</span>
         {presets.map(([label, w]) => (
           <button key={label} className="chip text-[9px] px-1.5 py-0.5"
-                  onClick={() => label === 'ORIGINE' ? onOrigin() : setWin(w)}
-                  title={label === 'ORIGINE' ? 'Réinitialiser la vue et les filtres d\'origine' : `Cadrage ${label}`}>[{label}]</button>
+                  onClick={() => label === 'TOUT' ? onOrigin() : setWin(w)}
+                  title={label === 'TOUT' ? 'Réinitialiser la vue sur 1900 à nos jours' : `Cadrage ${label}`}>[{label}]</button>
         ))}
         <button className={`chip text-[9px] px-1.5 py-0.5 ${zoomMode === 'xy' ? 'on' : ''}`} onClick={() => setZoomMode(m => m === 'x' ? 'xy' : 'x')}
                 title="Molette : zoom X seul, ou X+Y (Shift+molette force X+Y)">[ZOOM: {zoomMode === 'x' ? 'X' : 'X+Y'}]</button>
@@ -271,14 +280,55 @@ export default function OscilloScope({ events, allEvents, win, setWin, hidden, h
     return PAD.t + (1 - (f - yView.min) / (yView.max - yView.min)) * (OH - PAD.t - PAD.b);
   }, [yView]);
 
-  // ---------- grille ----------
+  // ---------- grille X à granularité dynamique (années -> mois -> jours -> heures) ----------
   const grid = useMemo(() => {
-    const steps = [500, 200, 100, 50, 20, 10, 5, 2, 1, 0.5, 0.25, 1 / 12, 1 / 52, 1 / 365];
-    const step = steps.find(s => range / s <= 12) || 1 / 365;
-    const minor = step / 5;
-    const vMaj = [], vMin = [], labels = [];
+    const plotW = OW - PAD.l - PAD.r;                 // ~942 unités viewBox
+    const maxTicks = Math.max(2, Math.floor(plotW / 64)); // >= ~75 px écran entre graduations
+    const niceOf = arr => v => { for (const n of arr) if (v <= n * (1 + 1e-9)) return n; return arr[arr.length - 1]; };
+    const span = range;
+    let step, fmt;
+    if (span > 8) {
+      // macro : années rondes (1900, 1920, ... 2026)
+      step = niceOf([1, 2, 5, 10, 20, 25, 50, 100, 200, 500, 1000])(span / maxTicks);
+      fmt = x => String(Math.round(x));
+    } else if (span > 1) {
+      // pluriannuel : années + semestres (2024, Juil 2024, 2025, ...)
+      const raw = span / maxTicks;
+      step = raw <= 0.25 ? 0.25 : raw <= 0.5 ? 0.5 : 1;
+      fmt = x => {
+        const d = decToDate(x);
+        const m = d.getUTCMonth();
+        if (m === 0) return String(d.getUTCFullYear());
+        if (step < 1 && m === 6) return `Juil ${d.getUTCFullYear()}`;
+        return '';
+      };
+    } else if (span > 0.12) {
+      // ~45 j à 1 an : mois + année (Août 2026, Sept 2026, ...)
+      step = 1 / 12;
+      fmt = x => { const d = decToDate(x); return `${MOIS[d.getUTCMonth()]} ${d.getUTCFullYear()}`; };
+    } else if (span > 0.008) {
+      // < 45 j : jours (05 Nov, 12 Nov, 26 Nov 2026)
+      step = niceOf([1, 2, 5, 7, 14, 30])(span * 365.25 / maxTicks) / 365.25;
+      fmt = (x, i) => {
+        const d = decToDate(x);
+        const withYear = d.getUTCMonth() === 0 || i === 0;
+        return `${String(d.getUTCDate()).padStart(2, '0')} ${MOIS[d.getUTCMonth()]}${withYear ? ' ' + d.getUTCFullYear() : ''}`;
+      };
+    } else {
+      // < ~3 j : heures (28 Nov 06h, 12h, 18h)
+      step = niceOf([1, 2, 3, 6, 12, 24])(span * 8766 / maxTicks) / 8766;
+      fmt = x => { const d = decToDate(x); return `${String(d.getUTCDate()).padStart(2, '0')} ${MOIS[d.getUTCMonth()]} ${String(d.getUTCHours()).padStart(2, '0')}h`; };
+    }
+    const vMaj = [], labels = [];
     const start = Math.ceil(win.x0 / step) * step;
-    for (let x = start; x <= win.x1 + 1e-9; x += step) { vMaj.push(x); labels.push([x, fmtYear(x, step)]); }
+    let i = 0;
+    for (let x = start; x <= win.x1 + 1e-9; x += step, i++) {
+      vMaj.push(x);
+      const t = fmt(x, i);
+      if (t) labels.push([x, t]);
+    }
+    const minor = step / 5;
+    const vMin = [];
     const mStart = Math.ceil(win.x0 / minor) * minor;
     for (let x = mStart; x <= win.x1 + 1e-9; x += minor) if (Math.abs(x / step - Math.round(x / step)) > 1e-6) vMin.push(x);
     const h = [];
@@ -406,7 +456,7 @@ export default function OscilloScope({ events, allEvents, win, setWin, hidden, h
           if (cartTitleRef.current && cartTitleRef.current.textContent !== t) {
             cartTitleRef.current.textContent = t;
             cartTitleRef.current.style.color = hit.e.groupColor || '#fff';
-            cartMetaRef.current.textContent = `${Math.floor(hit.e.year)} · ${hit.e.group}`;
+            cartMetaRef.current.textContent = `${fmtCal(hit.e.year)} · ${hit.e.group}`;
             const d = deltaOf(hit.e);
             cartValRef.current.textContent = `valeur ${fmtVal(model.yOf(hit.e))}` + (d != null ? ` · Δ ${d >= 0 ? '+' : ''}${d.toFixed(1)}` : '');
             cartValRef.current.style.color = d == null ? '#d1d5db' : (d >= 0 ? '#34d399' : '#ef4444');
@@ -554,7 +604,7 @@ export default function OscilloScope({ events, allEvents, win, setWin, hidden, h
       cart.style.transform = `translate(${Math.max(4, Math.min(px * m.kx + 14, m.rect.width - 250))}px, ${Math.max(4, Math.min(py * m.ky - 10, m.rect.height - 90))}px)`;
       cartTitleRef.current.textContent = ev.title || '';
       cartTitleRef.current.style.color = ev.groupColor || '#fff';
-      cartMetaRef.current.textContent = `${Math.floor(ev.year)} · ${ev.group}`;
+      cartMetaRef.current.textContent = `${fmtCal(ev.year)} · ${ev.group}`;
       const d = deltaOf(ev);
       cartValRef.current.textContent = `valeur ${fmtVal(model.yOf(ev))}` + (d != null ? ` · Δ ${d >= 0 ? '+' : ''}${d.toFixed(1)}` : '');
       cart.style.borderColor = ev.groupColor || '#00f0ff';
@@ -608,7 +658,8 @@ export default function OscilloScope({ events, allEvents, win, setWin, hidden, h
   }, [setWin, onResetAll]);
 
   const presets = useMemo(() => [
-    ['ORIGINE', INITIAL_VIEW_STATE.win],
+    ['TOUT', INITIAL_VIEW_STATE.win],                                   // reset complet : 1900 -> aujourd'hui
+    ['ARCHIVES <1900', { x0: XMIN, x1: 1900 }],                          // jalons antiques / projections lointaines
     ['2025–2026', { x0: 2025, x1: 2027 }],
     ['30J', { x0: NOW_YEAR - 30 / 365.25, x1: NOW_YEAR + 2 / 365.25 }],
     ['7J', { x0: NOW_YEAR - 7 / 365.25, x1: NOW_YEAR + 2 / 365.25 }],

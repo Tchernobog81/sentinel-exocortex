@@ -27,7 +27,7 @@ export default function LoomCore({ envelope, events, allEvents, filters, setFilt
   const [search, setSearch] = useState('');
   const searchRef = useRef(null);
   const [kineticOnly, setKineticOnly] = useState(false);
-  const [win, setWin] = useState({ x0: XMIN, x1: XMAX });
+  const [win, setWin] = useState({ ...INITIAL_VIEW_STATE.win }); // ouverture par défaut : 1900 -> aujourd'hui
   const winRef = useRef(win);
   winRef.current = win;
   const hiddenRef = useRef(hiddenGroups); hiddenRef.current = hiddenGroups;
@@ -197,7 +197,13 @@ export default function LoomCore({ envelope, events, allEvents, filters, setFilt
       setWin({ x0, x1 });
     }
   };
-  const jumpToEvent = target => { centerOn(target); setSelected(target); setActiveId(target.id); scrollToCard(target.id); };
+  const jumpToEvent = target => {
+    centerOn(target);
+    setSelected(target);
+    setActiveId(target.id);
+    scrollToCard(target.id);
+    window.__loomOsc.lockTarget?.(target);   // met à jour le réticule derrière la modale
+  };
 
   // surligne la carte active dans la liste et scrolle doucement dessus (étend la tranche paginée si besoin)
   const scrollToCard = id => {
@@ -287,6 +293,11 @@ export default function LoomCore({ envelope, events, allEvents, filters, setFilt
 
   const allVisible = Object.keys(groups).every(g => !hiddenGroups[g]);
 
+  // feuilletage chronologique dans la modale (parmi les événements des brins actifs)
+  const selIdx = selected ? navList.findIndex(x => x.id === selected.id) : -1;
+  const prevEv = selIdx > 0 ? navList[selIdx - 1] : null;
+  const nextEv = selIdx >= 0 && selIdx < navList.length - 1 ? navList[selIdx + 1] : null;
+
   return (
     // verrouillage strict : hauteur écran (100dvh via #root), overflow-hidden, colonne grid bornée minmax(0,1fr)
     <div className="h-full flex flex-col gap-2 sm:gap-3 min-h-0 overflow-hidden lg:grid lg:grid-cols-[300px_minmax(0,1fr)] lg:grid-rows-[minmax(0,1fr)]">
@@ -361,7 +372,7 @@ export default function LoomCore({ envelope, events, allEvents, filters, setFilt
           </div>
           <div className="flex items-center gap-1 ml-auto shrink-0">
             <button className="chip flex items-center gap-1" title="Exporter la vue filtrée en JSON" onClick={exportSlice}><FileJson size={11} /> EXPORT</button>
-            <button className="chip flex items-center gap-1" title="Vue complète (double-clic sismographe)" onClick={() => setWin({ x0: XMIN, x1: XMAX })}>
+            <button className="chip flex items-center gap-1" title="Réinitialiser la vue sur 1900 à nos jours (idem [TOUT])" onClick={resetAll}>
               <ArrowLeftRight size={11} /> ⟲ TOUT
             </button>
           </div>
@@ -473,6 +484,14 @@ export default function LoomCore({ envelope, events, allEvents, filters, setFilt
             <div><b className="text-neon-cyan uppercase text-[9px]">Convergences :</b> <span className="text-zinc-400">{selected.convergences || `Convergence ${selected.category} — signal intégré à la J-curve (groupe ${selected.group}).`}</span></div>
             {(selected.grandFilter || selected.grand_filter_analysis) && <div><b className="text-amber-400 uppercase text-[9px]">Grand Filtre :</b> <span className="text-zinc-400">{selected.grandFilter || selected.grand_filter_analysis}</span></div>}
             <div className="mt-1 text-zinc-500"><b className="uppercase text-[9px]">Directive NELA :</b> {selected.final_note || `prioriser la veille sur « ${String(selected.title).slice(0, 24)}… », corroboration 2+ sources, impact estimé ${(selected.impact_score ?? 0) >= 0.5 ? 'élevé' : 'modéré'}.`}</div>
+          </div>
+          {/* feuilletage chronologique ← précédent / suivant → (caméra + réticule mis à jour derrière) */}
+          <div className="mt-3 pt-2 border-t border-zinc-800 flex items-center gap-2">
+            <button className="chip flex items-center gap-1" disabled={!prevEv} style={{ opacity: prevEv ? 1 : 0.35 }}
+                    onClick={() => prevEv && jumpToEvent(prevEv)}>← Événement précédent</button>
+            <button className="chip flex items-center gap-1" disabled={!nextEv} style={{ opacity: nextEv ? 1 : 0.35 }}
+                    onClick={() => nextEv && jumpToEvent(nextEv)}>Événement suivant →</button>
+            <span className="ml-auto text-[9px] text-zinc-600 font-mono">{selIdx >= 0 ? selIdx + 1 : '—'} / {navList.length}</span>
           </div>
         </div>
         </div>
