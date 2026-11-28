@@ -11,7 +11,7 @@ import json
 from datetime import datetime
 from pathlib import Path
 
-DATA = Path('/Users/tcherno/sentinel-exocortex/loom_data.json')
+DATA = Path('/Volumes/Didier_Data/didier_share/sentinel-exocortex/loom_data.json')
 CAT = "🔮 IMAGINAIRE"
 
 # (year, label, who, description, tipping, realLabel or None)

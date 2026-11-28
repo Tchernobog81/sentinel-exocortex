@@ -5,11 +5,18 @@ import { useEffect, useRef, useState } from 'react';
 import { FALLBACK_LOOM_DATA } from './fallback_loom_data.js';
 
 const BASE = './'; // base relative : marche à la racine (serveur local) et sous /sentinel-exocortex/ (Pages)
+// Hôte souverain (Caddy+Funnel local) : on lit d'abord les fichiers locaux frais (écrits toutes les 5 min
+// dans dist/ par l'agent), le CDN raw.githubusercontent n'étant qu'un secours. Sur github.io c'est l'inverse.
+const SOVEREIGN_HOST = /\.ts\.net$/.test(location.hostname) || location.hostname === 'localhost' || location.hostname === '127.0.0.1';
 
 // GitHub Pages : source de fraîcheur des données = raw.githubusercontent (CDN), servi à chaque
 // push de l'agent local sans attendre un redéploiement Pages du site (le déploiement
 // ne se déclenche plus que sur les mises à jour du code de la page).
 const RAW_BASE = 'https://raw.githubusercontent.com/Tchernobog81/sentinel-exocortex/main/';
+
+// Polling intelligent : HEAD d'abord (Last-Modified/ETag), GET complet seulement si modifié ;
+// toute requête pendante est annulée via AbortController à chaque nouveau tick.
+// (lastHeadKey / pendingCtl vivent en refs DANS useSSE : chaque hook a les siens.)
 
 let modePromise = null;
 export function detectMode() {
@@ -96,6 +103,8 @@ export function useSSE(url, onMessage, pollMs = 5000) {
   const onMessageRef = useRef(onMessage);
   onMessageRef.current = onMessage;
   const dataRef = useRef(null);
+  const headKeyRef = useRef(null);   // dernier Last-Modified/ETag vu pour CE fichier
+  const ctlRef = useRef(null);       // AbortController de CE hook uniquement
 
   useEffect(() => {
     let es = null, iv = null, cancelled = false;
@@ -121,15 +130,35 @@ export function useSSE(url, onMessage, pollMs = 5000) {
 
       const tick = async () => {
         try {
+          if (ctlRef.current) { try { ctlRef.current.abort(); } catch {} }
+          ctlRef.current = new AbortController();
+          const sig = ctlRef.current.signal;
           const cb = '?cb=' + Date.now();
           let r = null;
           if (m === 'static') {
-            // Pages : d'abord le CDN raw (toujours à jour), puis les fichiers servis par Pages en secours
-            r = await fetch(RAW_BASE + staticFile + cb, { cache: 'no-store' }).catch(() => null);
-            if (!r || !r.ok) r = await fetch(BASE + staticFile + cb, { cache: 'no-store' }).catch(() => null);
+            // Souverain (.ts.net/localhost) : fichier local d'abord (frais, toutes les 5 min), CDN raw en secours.
+            // Pages (github.io) : CDN raw d'abord, fichiers servis en secours.
+            // Air-Gap pur en souverain : AUCUNE requête externe, fichier local uniquement.
+            const order = SOVEREIGN_HOST ? [BASE] : [RAW_BASE, BASE];
+            for (const b of order) {
+              const url = b + staticFile + cb;
+              // Polling intelligent : HEAD seulement APRÈS le premier chargement complet
+              // (au montage, un seul GET pour loom_data.json — zéro double-fetch)
+              if (headKeyRef.current) {
+                const h = await fetch(url, { method: 'HEAD', cache: 'no-store', signal: sig }).catch(() => null);
+                const key = h && h.ok ? (h.headers.get('last-modified') || h.headers.get('etag') || '') : null;
+                if (h && h.ok && key && key === headKeyRef.current && dataRef.current) { setConnected(true); return; }
+              }
+              r = await fetch(url, { cache: 'no-store', signal: sig }).catch(() => null);
+              if (r && r.ok) {
+                const key = r.headers.get('last-modified') || r.headers.get('etag') || '';
+                if (key) headKeyRef.current = key; // mémorisé depuis le GET initial
+                break;
+              }
+            }
           } else {
-            r = await fetch(BASE + apiPath + cb, { cache: 'no-store' }).catch(() => null);
-            if (!r || !r.ok) r = await fetch(BASE + staticFile + cb, { cache: 'no-store' }).catch(() => null);
+            r = await fetch(BASE + apiPath + cb, { cache: 'no-store', signal: sig }).catch(() => null);
+            if (!r || !r.ok) r = await fetch(BASE + staticFile + cb, { cache: 'no-store', signal: sig }).catch(() => null);
           }
           if (!r || !r.ok) throw new Error('no-data');
           let j = await r.json();
@@ -150,10 +179,13 @@ export function useSSE(url, onMessage, pollMs = 5000) {
         }
       };
       await tick();
-      iv = setInterval(tick, m === 'server' ? pollMs : Math.max(pollMs, 8000));
+      // le timer de polling (HEAD) ne démarre qu'après le premier rendu, en idle callback
+      const startPolling = () => { iv = setInterval(tick, m === 'server' ? pollMs : Math.max(pollMs, 8000)); };
+      if (typeof requestIdleCallback === 'function') requestIdleCallback(startPolling, { timeout: 3000 });
+      else iv = setTimeout(startPolling, 0);
     })();
 
-    return () => { cancelled = true; es?.close(); clearInterval(iv); };
+    return () => { cancelled = true; es?.close(); clearInterval(iv); if (ctlRef.current) { try { ctlRef.current.abort(); } catch {} } };
   }, [url, pollMs]);
 
   return { data, connected, mode };
@@ -166,8 +198,11 @@ export async function fetchRag() {
     const cb = '?cb=' + Date.now();
     let r = null;
     if (m === 'static') {
-      r = await fetch(RAW_BASE + 'rag.json' + cb, { cache: 'no-store' }).catch(() => null);
-      if (!r || !r.ok) r = await fetch(BASE + 'rag.json' + cb, { cache: 'no-store' }).catch(() => null);
+      const order = SOVEREIGN_HOST ? [BASE] : [RAW_BASE, BASE];
+      for (const b of order) {
+        r = await fetch(b + 'rag.json' + cb, { cache: 'no-store' }).catch(() => null);
+        if (r && r.ok) break;
+      }
     } else {
       r = await fetch(BASE + 'api/rag' + cb, { cache: 'no-store' }).catch(() => null);
       if (!r || !r.ok) r = await fetch(BASE + 'rag.json' + cb, { cache: 'no-store' }).catch(() => null);

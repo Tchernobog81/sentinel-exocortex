@@ -68,7 +68,14 @@ while true; do
   if [ "$BEFORE" != "$AFTER" ]; then
     git add loom_data.json telemetry.json rag.json scan_heartbeat.json v2/web/public/loom_data.json
     if git commit -q -m "🤖 Auto-update loom data (sentinel, $(date '+%Y-%m-%d %H:%M'))"; then
-      push_main
+      # Push GitHub Pages espacé (limite ~10 builds/h de Pages) : max 1 push/heure,
+      # ou immédiat si ENABLE_GH_SYNC=true. Le commit local, lui, reste immédiat à chaque cycle.
+      NOW=$(date +%s); LAST=$(cat "$ROOT/.gh_sync_last" 2>/dev/null || echo 0)
+      if [ "${ENABLE_GH_SYNC:-false}" = "true" ] || [ $((NOW - LAST)) -ge 3600 ]; then
+        if push_main; then echo "$NOW" > "$ROOT/.gh_sync_last"; fi
+      else
+        log "Commit local OK — push GitHub différé (espacement 1h ; ENABLE_GH_SYNC=true pour forcer)."
+      fi
     fi
   else
     log "Aucun nouvel événement."

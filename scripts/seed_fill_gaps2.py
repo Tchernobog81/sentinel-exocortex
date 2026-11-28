@@ -8,7 +8,7 @@ import json
 import os
 from pathlib import Path
 
-DATA = Path('/Users/tcherno/sentinel-exocortex/loom_data.json')
+DATA = Path('/Volumes/Didier_Data/didier_share/sentinel-exocortex/loom_data.json')
 
 # (year, label, who, category, desc, tipping)
 E = [

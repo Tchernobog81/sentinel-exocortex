@@ -1,12 +1,14 @@
 {
   "name": "loom-v2-web",
-  "version": "2.1.0",
+  "version": "3.0.2",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "postbuild": "node ../../scripts/inject-audit.mjs",
+    "release": "bash ../../scripts/bump-version.sh patch && npm run build"
   },
   "dependencies": {
     "echarts": "^5.5.1",

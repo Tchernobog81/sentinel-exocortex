@@ -1057,10 +1057,10 @@
 
         function updateFlux(data) {
             const now = new Date();
-            const nowYear = now.getFullYear() + now.getMonth() / 12;
-            // Liste complète antichronologique des derniers événements (30 derniers, faits vérifiés, non futurs)
+            // Liste complète antichronologique des derniers événements (30 derniers, faits vérifiés, non futurs :
+            // un timestamp > aujourd'hui + 1 jour = date hallucinée, exclu)
             const recent = data
-                .filter(d => !(d.category || "").includes("IMAGINAIRE") && d.verified !== false && d.timestamp && (d.year || 0) <= nowYear + 0.05)
+                .filter(d => !(d.category || "").includes("IMAGINAIRE") && d.verified !== false && d.timestamp && new Date(d.timestamp).getTime() <= now.getTime() + 86400000)
                 .map(d => ({ d, t: new Date(d.timestamp) }))
                 .filter(x => !isNaN(x.t.getTime()))
                 .sort((a, b) => b.t - a.t)

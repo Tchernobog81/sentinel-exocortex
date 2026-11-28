@@ -46,11 +46,11 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 LOCAL_DATA_FILE = os.environ.get("LOCAL_DATA_FILE", str(PROJECT_ROOT / "loom_data.json"))
 SCAN_INTERVAL = int(os.environ.get("SCAN_INTERVAL", 3600))
 
-VERSION = "v179"
+VERSION = "v188"
 
 # LLM local (Ollama) outillé
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
-OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "hermes3:8b")
+OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "llama3.1:8b")
 OLLAMA_FALLBACK_MODELS = [m for m in os.environ.get("OLLAMA_FALLBACK_MODELS", "qwen3:8b").split(",") if m]
 ANALYSIS_MODE = os.environ.get("ANALYSIS_MODE", "llm")  # "llm" ou "simulate"
 MAX_TOOL_ITERATIONS = int(os.environ.get("MAX_TOOL_ITERATIONS", "4"))
@@ -197,8 +197,22 @@ def web_search(query: str, max_results: int = 6) -> List[Dict[str, str]]:
             })
         return results
     except Exception as e:
+        logger.warning(f"[TOOL] DuckDuckGo en échec ({e}), fallback Google News RSS")
+    # 3) Google News RSS (avec pacing anti-429) : dernier recours, source de corroboration média
+    try:
+        url = f"https://news.google.com/rss/search?q={requests.utils.quote(q)}&hl=fr&gl=FR&ceid=FR:fr"
+        content = _fetch_rss_content(url)
+        feed = feedparser.parse(content)
+        results = [{
+            "title": getattr(e, "title", ""),
+            "url": getattr(e, "link", ""),
+            "snippet": re.sub(r"<[^>]+>", "", getattr(e, "summary", ""))[:300],
+        } for e in feed.entries[:max_results]]
+        if results:
+            return results
+    except Exception as e:
         logger.error(f"[TOOL] web_search en échec: {e}")
-        return []
+    return []
 
 
 def fetch_url(url: str, max_chars: int = 6000) -> str:
@@ -214,6 +228,26 @@ def fetch_url(url: str, max_chars: int = 6000) -> str:
         return text[:max_chars]
     except Exception as e:
         return f"ERREUR fetch_url: {e}"
+
+
+_LAST_NET_CHECK = [0.0, True]
+
+
+def internet_ok() -> bool:
+    """Sonnerie réseau rapide (cache 60 s). False = coupure : le factcheck ne peut plus
+    corroborer, et la veille LLM ne doit PAS tourner (ses outils web échouent -> il hallucine)."""
+    import requests as _rq
+    now = time.time()
+    if now - _LAST_NET_CHECK[0] < 60:
+        return _LAST_NET_CHECK[1]
+    try:
+        r = _rq.get("https://www.google.com/generate_204", timeout=5)
+        ok = (r.status_code == 204)
+    except Exception:
+        ok = False
+    _LAST_NET_CHECK[0] = now
+    _LAST_NET_CHECK[1] = ok
+    return ok
 
 
 OLLAMA_TOOLS = [
@@ -620,7 +654,65 @@ SIGNAL_KEYWORDS = [
     "panne", "outage", "down", "indisponible", "indisponibilité", "incident", "ddos",
     "climat", "réchauffement", "biodiversité", "giiec", "canicule", "inondation", "sécheresse",
     "extinction", "corail", "banquise", "record", "température",
+    "quantique", "qubit", "jensen", "nvidia", "gpu", "crispr", "biotech",
+    "thérapie génique", "génome", "fusion nucléaire", "boson", "cern",
 ]
+
+# Blacklist anti-bruit DURE (indépendante du prompt éditable depuis le dashboard) :
+# sport, petites annonces, copypastas viraux. Appliquée au scan RSS, au delta LLM et au factcheck.
+NOISE_RE = re.compile(
+    r"\bcyclisme\b|\bv[ée]los?\b|\bbicycles?\b|\bbikes?\b|\bpeloton\b|tour de france|环法|自行车|车队"
+    r"|\bgiro\b|\bvuelta\b|roubaix|formule\s?1|\broland-garros\b|\bwimbledon\b|\btennis\b"
+    r"|\bfootball\b|\bmercato\b|\blequipe\b|jeux olympiques|coupe du monde|\bjo 2026\b"
+    r"|petites annonces|sport automobile|\bsupporters?\b",
+    re.I)
+
+
+CJK_RE = re.compile(r"[一-鿿]")
+
+
+def is_noise(text: str) -> bool:
+    """Vrai si le texte tombe dans la blacklist anti-bruit (sport, annonces, viralité).
+    Un titre 100% CJK sans aucune lettre latine (court) = charabia viral."""
+    t = text or ""
+    if NOISE_RE.search(t):
+        return True
+    if len(t) < 120 and CJK_RE.search(t) and not re.search(r"[A-Za-z]", t):
+        return True
+    return False
+
+
+# Google News rate-limite agressivement (429) au-delà de quelques requêtes/min depuis une IP :
+# pacing entre requêtes + retry avec backoff exponentiel sur 429.
+RSS_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+                  "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+    "Accept-Language": "fr-FR,fr;q=0.9",
+}
+RSS_PACING_S = float(os.environ.get("RSS_PACING_S", "3"))
+RSS_MAX_RETRIES = int(os.environ.get("RSS_MAX_RETRIES", "2"))
+
+
+def _fetch_rss_content(url: str):
+    """GET un flux RSS Google News. Retry avec backoff exponentiel sur 429 (rate limit)."""
+    import requests
+    last_err = None
+    for attempt in range(RSS_MAX_RETRIES + 1):
+        if attempt:
+            backoff = 20 * (2 ** (attempt - 1))
+            logger.warning(f"[SCAN] 429 rate-limit, nouvel essai dans {backoff}s")
+            time.sleep(backoff)
+        try:
+            resp = requests.get(url, timeout=15, headers=RSS_HEADERS)
+            if resp.status_code == 429:
+                last_err = RuntimeError("429 Too Many Requests")
+                continue
+            resp.raise_for_status()
+            return resp.content
+        except Exception as e:
+            last_err = e
+            break
+    raise last_err
 
 
 def scan_google_news_rss(max_events: int = 6) -> List[Dict[str, Any]]:
@@ -634,20 +726,23 @@ def scan_google_news_rss(max_events: int = 6) -> List[Dict[str, Any]]:
 
     seen_titles = set()
     candidates = []
-    for q in RSS_QUERIES:
+    for i, q in enumerate(RSS_QUERIES):
         url = f"https://news.google.com/rss/search?q={requests.utils.quote(q)}&hl=fr&gl=FR&ceid=FR:fr"
         try:
-            resp = requests.get(url, timeout=15)
-            resp.raise_for_status()
-            feed = feedparser.parse(resp.content)
+            content = _fetch_rss_content(url)
+            feed = feedparser.parse(content)
         except Exception as e:
             logger.warning(f"[SCAN] RSS en échec pour {q!r}: {e}")
             continue
+        if i < len(RSS_QUERIES) - 1:
+            time.sleep(RSS_PACING_S)  # pacing anti-429 entre les requêtes
         for entry in feed.entries[:8]:
             title = getattr(entry, "title", "")
             text = (title + " " + getattr(entry, "summary", "")).lower()
             if title in seen_titles:
                 continue
+            if is_noise(text) or is_noise(title):
+                continue  # anti-bruit dur : sport, petites annonces, charabia CJK...
             if not any(k in text for k in SIGNAL_KEYWORDS):
                 continue  # hype/pop filtré
             seen_titles.add(title)
@@ -678,9 +773,16 @@ def delta_item_to_event(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     title = clean_text(str(item.get("title", "")))
     if not title:
         return None
+    if is_noise(title) or is_noise(title + " " + str(item.get("summary", ""))):
+        return None  # anti-bruit dur côté veille LLM delta
     url = str(item.get("source_url") or "") or "#"
     source = clean_text(str(item.get("source") or "")) or "Veille LLM"
     date_str = str(item.get("date") or "") or datetime.date.today().isoformat()
+    try:
+        if datetime.date.fromisoformat(date_str[:10]) > datetime.date.today() + datetime.timedelta(days=1):
+            return None  # date future hallucinée par le LLM (un fait ne peut pas être daté du futur)
+    except ValueError:
+        pass
     year = item.get("year")
     if year is None:
         try:
@@ -1208,6 +1310,11 @@ def run_sentinel_cycle(api_client: APIClient = None, storage: LocalStorage = Non
     ]
     if os.environ.get("SIMULATOR", "0") == "1":
         scanners.append(("Simulateur", scan_simulator))
+    if not internet_ok():
+        # Coupure réseau : sans outils web, le LLM local hallucine un delta (événements slop
+        # avec dates futures). On désactive la veille LLM Δ et le scan RSS le temps de la coupure.
+        logger.warning("[CYCLE] ⚠️ Coupure réseau détectée : veille LLM Δ et scan RSS désactivés (anti-hallucination), factcheck bloqué.")
+        scanners = [s for s in scanners if s[0] not in ("Veille LLM Δ", "Google News RSS")]
 
     new_events = []
     updates = list(merged_updates)
@@ -1337,6 +1444,12 @@ def factcheck(ev):
     if any(label.startswith(p) for p in ("Horloge de l'Apocalypse", "⏰ Horloge", "Stade de Singularité")):
         ev["verified"] = True
         return True
+    if not internet_ok():
+        # Coupure réseau : aucune corroboration possible (search + fetch down). Un domaine
+        # "trusted" seul ne suffit pas — le LLM local hallucine justement des URLs trusted.
+        logger.warning(f"[FACTCHECK] coupure réseau : aucune corroboration possible, ignoré: {label}")
+        ev["verified"] = False
+        return False
     url = ev.get("url", "") or ""
     source = (ev.get("whoWhat", "") or "").lower()
     try:
@@ -1347,7 +1460,11 @@ def factcheck(ev):
     text = (label + " " + (ev.get("description", "") or "") + " " + url + " " + source + " " +
             " ".join(r.get("title", "") + " " + r.get("snippet", "") for r in res)).lower()
     relevant = any(k in text for k in RELEVANCE_KEYWORDS)
-    excluded = any(x in text for x in load_exclude_keywords())  # section optionnelle du prompt (désormais vide)
+    excluded = any(x in text for x in load_exclude_keywords())  # section [MOTS-CLÉS À EXCLURE] du prompt
+    if is_noise(label) or is_noise(label + " " + (ev.get("description", "") or "")):
+        logger.warning(f"[FACTCHECK] bruit (blacklist dure), ignoré: {label}")
+        ev["verified"] = False
+        return False
     if excluded:
         logger.warning(f"[FACTCHECK] mot-clé exclu (prompt perso), ignoré: {label}")
     # CORROBORATION DURcie : on ne compte que les sources de confiance —

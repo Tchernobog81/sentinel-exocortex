@@ -6,7 +6,7 @@ import json
 import zlib
 from pathlib import Path
 
-DATA = Path('/Users/tcherno/sentinel-exocortex/loom_data.json')
+DATA = Path('/Volumes/Didier_Data/didier_share/sentinel-exocortex/loom_data.json')
 
 MATRIX = {
     "COGNITION": [

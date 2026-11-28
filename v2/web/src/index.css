@@ -10,6 +10,9 @@
 
 html, body, #root { height: 100%; }
 
+/* Verrouillage strict du shell : aucune expansion verticale infinie possible */
+#root { height: 100dvh; max-height: 100dvh; overflow: hidden; }
+
 body {
   background: #050508;
   color: #e5e7eb;
@@ -18,6 +21,7 @@ body {
     repeating-linear-gradient(0deg, rgba(0, 240, 255, 0.025) 0 1px, transparent 1px 3px),
     radial-gradient(ellipse at 50% -20%, rgba(0, 240, 255, 0.08), transparent 60%);
   overflow: hidden;
+  overscroll-behavior: none;
 }
 
 .panel {
@@ -86,3 +90,10 @@ input[type='range'] { accent-color: var(--neon-cyan); }
   .tab-btn { padding: 10px 12px; }
   .chip { padding: 6px 12px; }
 }
+
+/* impulsion lumineuse de repérage (target lock) — disparaît en ~1.2 s, aucun cercle permanent */
+@keyframes loomflash {
+  0% { opacity: 1; transform: scale(0.5); }
+  100% { opacity: 0; transform: scale(2); }
+}
+.loom-flash { animation: loomflash 1.2s ease-out forwards; transform-box: fill-box; transform-origin: center; }

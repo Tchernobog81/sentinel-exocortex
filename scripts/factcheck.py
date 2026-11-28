@@ -8,7 +8,7 @@ import json
 from datetime import date
 from pathlib import Path
 
-DATA = Path('/Users/tcherno/sentinel-exocortex/loom_data.json')
+DATA = Path('/Volumes/Didier_Data/didier_share/sentinel-exocortex/loom_data.json')
 now = date.today().year + date.today().month / 12
 
 lock = open(str(DATA) + '.lock', 'a+')

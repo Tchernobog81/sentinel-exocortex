@@ -82,11 +82,46 @@ function exportFromJsonFallback() {
     console.warn('DB indisponible, fallback JSON:', e.message);
     events = exportFromJsonFallback();
   }
-  const json = JSON.stringify(events, null, 2);
+  // --- Allègement du snapshot : aucun vecteur/champ interne, doublons supprimés, JSON compact ---
+  // Le front PWA ne consomme pas : summary (doublon de description), remedy_text/poison_text
+  // (non mappés), final_note (non mappé), title/source/source_url (doublons de label/whoWhat/url),
+  // img, raw, et aucun embedding/vecteur. On ne garde que les champs lus par v2/web/src.
+  const DROP = new Set(['summary', 'remedy_text', 'poison_text', 'final_note', 'img', 'raw', 'embedding', 'vector', 'raw_html']);
+  const light = events.map(e => {
+    const o = {};
+    for (const [k, v] of Object.entries(e)) {
+      if (DROP.has(k)) continue;
+      if (k === 'title' && 'label' in e && v === e.label) continue;
+      if (k === 'source' && 'whoWhat' in e && v === e.whoWhat) continue;
+      if (k === 'source_url' && 'url' in e && v === e.url) continue;
+      if (k === 's_curve_label') continue; // doublon textuel de s_curve_phase
+      if (k === 'sources' && Array.isArray(v)) {
+        // occurrences médias : on garde source + url uniquement (le title de chaque occurrence alourdit sans être affiché)
+        o[k] = v.map(s => (s && typeof s === 'object' ? { ...(s.source ? { source: s.source } : {}), ...(s.url ? { url: s.url } : {}) } : s));
+        continue;
+      }
+      o[k] = v;
+    }
+    return o;
+  });
+  const json = JSON.stringify(light); // compact : pas d'indentation (divise la taille par ~3)
   const targets = [
     path.join(db.ROOT, 'loom_data.json'),
     path.join(db.ROOT, 'v2', 'web', 'public', 'loom_data.json'),
   ];
+  // Cible souveraine : si le build dist/ existe, le mettre à jour directement à chaque cycle
+  // (l'instance Caddy+Funnel voit les données fraîches sans recompiler l'UI). On y copie aussi
+  // les fichiers de télémétrie volatils pour que le dashboard statique les lise frais.
+  const distDir = path.join(db.ROOT, 'v2', 'web', 'dist');
+  if (fs.existsSync(distDir)) {
+    targets.push(path.join(distDir, 'loom_data.json'));
+    for (const extra of ['telemetry.json', 'rag.json', 'scan_heartbeat.json']) {
+      const src = path.join(db.ROOT, extra);
+      if (fs.existsSync(src)) {
+        try { fs.copyFileSync(src, path.join(distDir, extra)); } catch {}
+      }
+    }
+  }
   for (const t of targets) {
     fs.mkdirSync(path.dirname(t), { recursive: true });
     fs.writeFileSync(t, json);
