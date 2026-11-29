@@ -325,7 +325,11 @@ export default function OscilloScope({ events, allEvents, win, setWin, hidden, h
     for (let x = start; x <= win.x1 + 1e-9; x += step, i++) {
       vMaj.push(x);
       const t = fmt(x, i);
-      if (t) labels.push([x, t]);
+      // dédup : jamais deux libellés consécutifs identiques (ex. "Janv 2026" deux fois à la jointure d'année)
+      if (t) {
+        const prev = labels[labels.length - 1];
+        if (!prev || prev[1] !== t) labels.push([x, t]);
+      }
     }
     const minor = step / 5;
     const vMin = [];

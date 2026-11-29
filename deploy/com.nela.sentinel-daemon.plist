@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.nela.sentinel-daemon</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>/Volumes/Didier_Data/didier_share/sentinel-exocortex/scripts/run-sentinel-daemon.sh</string>
+    </array>
+    <!-- Relance automatique immédiate par macOS si le processus s'arrête (KeepAlive),
+         et démarrage au login (RunAtLoad). Le wrapper attend le montage du volume externe. -->
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>SCAN_INTERVAL</key>
+        <string>300</string>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>/Volumes/Didier_Data/didier_share/sentinel-exocortex/logs/sentinel-daemon.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Volumes/Didier_Data/didier_share/sentinel-exocortex/logs/sentinel-daemon.log</string>
+    <key>ProcessType</key>
+    <string>Background</string>
+</dict>
+</plist>

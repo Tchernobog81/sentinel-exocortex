@@ -118,13 +118,20 @@ function exportFromJsonFallback() {
     for (const extra of ['telemetry.json', 'rag.json', 'scan_heartbeat.json']) {
       const src = path.join(db.ROOT, extra);
       if (fs.existsSync(src)) {
-        try { fs.copyFileSync(src, path.join(distDir, extra)); } catch {}
+        try {
+          const dst = path.join(distDir, extra);
+          fs.copyFileSync(src, dst + '.tmp');
+          fs.renameSync(dst + '.tmp', dst);
+        } catch {}
       }
     }
   }
   for (const t of targets) {
     fs.mkdirSync(path.dirname(t), { recursive: true });
-    fs.writeFileSync(t, json);
+    // écriture atomique : tmp + rename (jamais de loom_data.json tronqué en cours de lecture)
+    const tmp = t + '.tmp';
+    fs.writeFileSync(tmp, json);
+    fs.renameSync(tmp, t);
     console.log('écrit:', path.relative(db.ROOT, t));
   }
   const clock = events.filter(e => e.doomsday_minutes != null);

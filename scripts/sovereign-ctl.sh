@@ -92,6 +92,87 @@ stop_caddy() {
   rm -f "$PIDFILE"
 }
 
+# --- Démon de veille H24 (launchd com.nela.sentinel-daemon, KeepAlive) ---
+DAEMON_LABEL="com.nela.sentinel-daemon"
+DAEMON_PLIST_SRC="$DEPLOY/$DAEMON_LABEL.plist"
+DAEMON_PLIST_DST="$LAUNCH_AGENTS/$DAEMON_LABEL.plist"
+DAEMON_PIDFILE="$ROOT/.run/sentinel-daemon.pid"
+DAEMON_LOG="$ROOT/logs/sentinel-daemon.log"
+
+daemon_pid() {
+  local p
+  p="$(launchctl list 2>/dev/null | awk -v l="$DAEMON_LABEL" '$3==l{print $1}' | head -1)"
+  [ -n "$p" ] && { echo "$p"; return; }
+  [ -f "$DAEMON_PIDFILE" ] && { cat "$DAEMON_PIDFILE" 2>/dev/null; return; }
+  pgrep -f "sentinel\.py" 2>/dev/null | head -1 || true
+}
+daemon_running() {
+  local p; p="$(daemon_pid)"; [ -n "$p" ] && kill -0 "$p" 2>/dev/null
+}
+
+daemon_start() {
+  mkdir -p "$LAUNCH_AGENTS" "$ROOT/.run" "$ROOT/logs"
+  cp "$DAEMON_PLIST_SRC" "$DAEMON_PLIST_DST"
+  # Sur volume amovible, launchd (domaine user) peut être bloqué par TCC (EPERM) : on tente
+  # quand même, puis on vérifie qu'un process tourne réellement ; sinon fallback session directe.
+  launchctl bootout "gui/$(id -u)/$DAEMON_LABEL" 2>/dev/null || true
+  launchctl bootstrap "gui/$(id -u)" "$DAEMON_PLIST_DST" 2>/dev/null || true
+  sleep 3
+  if ! daemon_running; then
+    say "launchd indisponible sur ce volume (TCC) — lancement direct en session (pidfile $DAEMON_PIDFILE)"
+    launchctl bootout "gui/$(id -u)/$DAEMON_LABEL" 2>/dev/null || true
+    rm -f "$DAEMON_PLIST_DST"
+    nohup bash "$ROOT/scripts/run-sentinel-daemon.sh" >>"$DAEMON_LOG" 2>&1 < /dev/null &
+    disown 2>/dev/null || true
+    echo $! > "$DAEMON_PIDFILE"
+    sleep 3
+  fi
+  if daemon_running; then
+    say "démon sentinel H24: ACTIF pid=$(daemon_pid) (log: $DAEMON_LOG)"
+  else
+    say "ERREUR: démon non démarré — voir $DAEMON_LOG"; exit 1
+  fi
+}
+
+daemon_stop() {
+  launchctl bootout "gui/$(id -u)/$DAEMON_LABEL" 2>/dev/null || true
+  local p; p="$(daemon_pid)"
+  [ -n "$p" ] && kill "$p" 2>/dev/null || true
+  pkill -f "run-sentinel-daemon.sh" 2>/dev/null || true
+  pkill -f "sentinel\.py" 2>/dev/null || true
+  rm -f "$DAEMON_PIDFILE"
+  say "démon sentinel H24: ARRÊTÉ"
+}
+
+daemon_status() {
+  if daemon_running; then
+    local p up
+    p="$(daemon_pid)"
+    up="$(ps -o etime= -p "$p" 2>/dev/null | tr -d ' ')"
+    say "daemon: ACTIF pid=$p uptime=${up:-?} (launchd KeepAlive: $(launchctl list 2>/dev/null | awk -v l="$DAEMON_LABEL" '$3==l{print "chargé"; exit}'))"
+  else
+    say "daemon: ARRÊTÉ"
+  fi
+  if [ -f "$ROOT/scan_heartbeat.json" ]; then
+    python3 - "$ROOT/scan_heartbeat.json" <<'PY' || true
+import json, sys, datetime
+try:
+    hb = json.load(open(sys.argv[1]))
+    last = hb.get("last_scan", "?")
+    age = ""
+    try:
+        t = datetime.datetime.fromisoformat(last.replace("Z", "+00:00"))
+        age = f" (il y a {int((datetime.datetime.now(datetime.timezone.utc)-t).total_seconds())}s)"
+    except Exception: pass
+    print(f"[sovereign] daemon dernier cycle: last_scan={last}{age} events_total={hb.get('events_total')} agent={hb.get('agent')}")
+except Exception as e:
+    print(f"[sovereign] scan_heartbeat.json illisible: {e}")
+PY
+  else
+    say "scan_heartbeat.json: absent (aucun cycle exécuté)"
+  fi
+}
+
 case "${1:-status}" in
   start)
     [ -n "$CADDY" ] || { say "ERREUR: caddy introuvable — installer avec: brew install caddy"; exit 1; }
@@ -119,6 +200,7 @@ case "${1:-status}" in
   status)
     if caddy_running; then say "caddy: ACTIF pid=$(caddy_pid) sur 127.0.0.1:$PORT (root=$DIST, launchd KeepAlive)"; else say "caddy: ARRÊTÉ"; fi
     u="$(funnel_url)"; [ -n "$u" ] && say "funnel: ACTIF $u" || say "funnel: OFF"
+    daemon_status
     if [ -f "$DIST/loom_data.json" ]; then
       mtime="$(date -r "$DIST/loom_data.json" '+%Y-%m-%d %H:%M:%S')"
       n="$(python3 -c "import json;print(len(json.load(open('$DIST/loom_data.json'))))" 2>/dev/null || echo '?')"
@@ -147,6 +229,10 @@ case "${1:-status}" in
       say "aucun audit présent ($DIST/audit.html)"
     fi
     ;;
+  daemon-start)   daemon_start ;;
+  daemon-stop)    daemon_stop ;;
+  daemon-restart) daemon_stop; sleep 2; daemon_start ;;
+  daemon-logs)    say "--- 40 dernières lignes de $DAEMON_LOG ---"; tail -n 40 "$DAEMON_LOG" 2>/dev/null || say "(log absent)" ;;
   *)
-    echo "usage: $0 {start|lan-only|stop|status|clean-audit|deploy}"; exit 2;;
+    echo "usage: $0 {start|lan-only|stop|status|clean-audit|deploy|daemon-start|daemon-stop|daemon-restart|daemon-logs}"; exit 2;;
 esac

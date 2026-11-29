@@ -165,7 +165,7 @@ def web_search(query: str, max_results: int = 6) -> List[Dict[str, str]]:
     # 1) Bing RSS
     try:
         rss = f"https://www.bing.com/search?q={requests.utils.quote(q)}&format=rss"
-        resp = requests.get(rss, timeout=15, headers={"User-Agent": "Mozilla/5.0"})
+        resp = requests.get(rss, timeout=(8, 20), headers={"User-Agent": "Mozilla/5.0"})
         resp.raise_for_status()
         feed = feedparser.parse(resp.content)
         results = []
@@ -183,7 +183,7 @@ def web_search(query: str, max_results: int = 6) -> List[Dict[str, str]]:
     try:
         resp = requests.post(
             "https://html.duckduckgo.com/html/",
-            data={"q": q}, timeout=15, headers={"User-Agent": "Mozilla/5.0"}
+            data={"q": q}, timeout=(8, 20), headers={"User-Agent": "Mozilla/5.0"}
         )
         resp.raise_for_status()
         titles = re.findall(r'class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>', resp.text)
@@ -219,7 +219,7 @@ def fetch_url(url: str, max_chars: int = 6000) -> str:
     """Récupère le texte brut d'une page (tronqué)."""
     import requests
     try:
-        resp = requests.get(url, timeout=20, headers={"User-Agent": "Mozilla/5.0 (CortexLoom Sentinel)"})
+        resp = requests.get(url, timeout=(8, 20), headers={"User-Agent": "Mozilla/5.0 (CortexLoom Sentinel)"})
         resp.raise_for_status()
         text = resp.text[:200_000]
         text = re.sub(r"(?is)<(script|style|nav|footer|header)[^>]*>.*?</\1>", " ", text)
@@ -241,7 +241,7 @@ def internet_ok() -> bool:
     if now - _LAST_NET_CHECK[0] < 60:
         return _LAST_NET_CHECK[1]
     try:
-        r = _rq.get("https://www.google.com/generate_204", timeout=5)
+        r = _rq.get("https://www.google.com/generate_204", timeout=(5, 8))
         ok = (r.status_code == 204)
     except Exception:
         ok = False
@@ -324,14 +324,24 @@ def load_exclude_keywords() -> list:
     return []
 
 
-def _ollama_chat(model: str, messages: List[Dict[str, Any]], with_tools: bool = True) -> Optional[Dict[str, Any]]:
+def _ollama_chat(model: str, messages: List[Dict[str, Any]], with_tools: bool = True, json_mode: bool = False) -> Optional[Dict[str, Any]]:
     import requests
     payload = {"model": model, "messages": messages, "stream": False}
     if with_tools:
         payload["tools"] = OLLAMA_TOOLS
-    resp = requests.post(f"{OLLAMA_URL}/api/chat", json=payload, timeout=180)
-    resp.raise_for_status()
-    return resp.json()
+    if json_mode:
+        # JSON structuré forcé : élimine les blocs markdown et le texte parasite autour du JSON
+        payload["format"] = "json"
+    last_err = None
+    for attempt in range(2):  # timeout dur 90 s par appel + 1 retry unique
+        try:
+            resp = requests.post(f"{OLLAMA_URL}/api/chat", json=payload, timeout=(8, 90))
+            resp.raise_for_status()
+            return resp.json()
+        except Exception as e:
+            last_err = e
+            logger.warning(f"[OLLAMA] {model} tentative {attempt + 1}/2 en échec: {e}")
+    raise last_err
 
 
 def _execute_tool_call(call: Dict[str, Any]) -> str:
@@ -461,11 +471,12 @@ def research_and_analyze(title: str, summary: str, url: str, source: str) -> Opt
     models = [OLLAMA_MODEL] + [m for m in OLLAMA_FALLBACK_MODELS if m != OLLAMA_MODEL]
     for model in models:
         try:
-            for _ in range(MAX_TOOL_ITERATIONS):
-                resp = _ollama_chat(model, messages, with_tools=True)
+            for it in range(MAX_TOOL_ITERATIONS):
+                last = it == MAX_TOOL_ITERATIONS - 1
+                resp = _ollama_chat(model, messages, with_tools=not last, json_mode=last)
                 msg = resp.get("message", {})
                 tool_calls = msg.get("tool_calls") or []
-                if tool_calls:
+                if tool_calls and not last:
                     messages.append({"role": "assistant", "content": msg.get("content") or "", "tool_calls": tool_calls})
                     for call in tool_calls:
                         result = _execute_tool_call(call)
@@ -703,7 +714,7 @@ def _fetch_rss_content(url: str):
             logger.warning(f"[SCAN] 429 rate-limit, nouvel essai dans {backoff}s")
             time.sleep(backoff)
         try:
-            resp = requests.get(url, timeout=15, headers=RSS_HEADERS)
+            resp = requests.get(url, timeout=(8, 20), headers=RSS_HEADERS)
             if resp.status_code == 429:
                 last_err = RuntimeError("429 Too Many Requests")
                 continue
@@ -793,6 +804,23 @@ def delta_item_to_event(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     analysis = _parse_analysis_json(json.dumps(item)) or {}
     passthrough = ("title", "source", "source_url", "date", "summary", "category",
                    "is_kinetic_signal", "impact_score", "remedy_text", "poison_text", "s_curve_label")
+    # --- Séparation stricte published_at vs ingested_at (fin du "T12:00:00" artificiel) ---
+    # Si la source fournit un horodatage complet (YYYY-MM-DDTHH:MM[:SS]) on le conserve tel quel
+    # en ISO-8601 UTC ; si elle ne fournit qu'une date brute, AUCUNE heure n'est inventée :
+    # c'est l'heure réelle de découverte (ingested_at = now UTC) qui ordonne le flux entrant
+    # et positionne le point fin sur la courbe. COALESCE(published_at, ingested_at).
+    ingested_at = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    published_at = None
+    m_ts = re.match(r"^\s*(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}(?::\d{2})?)", date_str)
+    if m_ts:
+        hhmmss = m_ts.group(2) if len(m_ts.group(2)) == 8 else m_ts.group(2) + ":00"
+        published_at = f"{m_ts.group(1)}T{hhmmss}Z"
+    ts = published_at or ingested_at
+    try:
+        impact = float(item.get("impact_score") or 0.5)
+    except (TypeError, ValueError):
+        impact = 0.5
+    impact = max(0.0, min(1.0, impact))  # champ borné
     seed_val = zlib.crc32(title.encode("utf-8"))
     random.seed(seed_val)
     value = random.randint(20000, 50000)
@@ -805,12 +833,14 @@ def delta_item_to_event(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "whoWhat": source,
         "description": clean_text(str(item.get("summary") or "")),
         "url": url,
-        "timestamp": date_str + "T12:00:00",
+        "timestamp": ts,
+        "published_at": published_at or date_str[:10],
+        "ingested_at": ingested_at,
         "tipping": bool(item.get("is_kinetic_signal")),
         "verified": True,
-        "date": date_str,
+        "date": date_str[:10],
         "source_url": url,
-        "impact_score": float(item.get("impact_score") or 0.5),
+        "impact_score": impact,
         "remedy_text": item.get("remedy_text") or analysis.get("remedy_text"),
         "poison_text": item.get("poison_text") or analysis.get("poison_text"),
         "s_curve_label": item.get("s_curve_label") or analysis.get("s_curve_label"),
@@ -838,11 +868,12 @@ def scan_cycle_delta(max_events: int = 6) -> List[Dict[str, Any]]:
     models = [OLLAMA_MODEL] + [m for m in OLLAMA_FALLBACK_MODELS if m != OLLAMA_MODEL]
     for model in models:
         try:
-            for _ in range(MAX_TOOL_ITERATIONS):
-                resp = _ollama_chat(model, messages, with_tools=True)
+            for it in range(MAX_TOOL_ITERATIONS):
+                last = it == MAX_TOOL_ITERATIONS - 1
+                resp = _ollama_chat(model, messages, with_tools=not last, json_mode=last)
                 msg = resp.get("message", {})
                 tool_calls = msg.get("tool_calls") or []
-                if tool_calls:
+                if tool_calls and not last:
                     messages.append({"role": "assistant", "content": msg.get("content") or "", "tool_calls": tool_calls})
                     for call in tool_calls:
                         result = _execute_tool_call(call)
@@ -1017,7 +1048,7 @@ class LocalStorage:
                 sorted_data = sorted(data, key=lambda x: x.get("year", 0))
                 tmp = self.file_path.with_suffix(".tmp")
                 with open(tmp, "w", encoding="utf-8") as f:
-                    json.dump(sorted_data, f, indent=2, ensure_ascii=False)
+                    json.dump(sorted_data, f, ensure_ascii=False, separators=(",", ":"))  # compact : ~3x plus petit
                 os.replace(tmp, self.file_path)
             finally:
                 self._unlock(fd)
@@ -1061,7 +1092,7 @@ class APIClient:
     def get_data(self) -> List[Dict[str, Any]]:
         try:
             import requests
-            response = requests.get(self.base_url, timeout=20)
+            response = requests.get(self.base_url, timeout=(8, 20))
             response.raise_for_status()
             return response.json()
         except Exception as e:
@@ -1072,7 +1103,7 @@ class APIClient:
         """POST idempotent (upsert par id côté serveur)."""
         try:
             import requests
-            response = requests.post(self.base_url, json=events, timeout=60)
+            response = requests.post(self.base_url, json=events, timeout=(8, 30))
             response.raise_for_status()
             result = response.json()
             logger.info(f"[API] Upsert OK : {result}")
@@ -1086,7 +1117,7 @@ class APIClient:
         try:
             import requests
             url = self.base_url.rsplit("/data", 1)[0] + "/heartbeat"
-            r = requests.post(url, json=payload, timeout=15)
+            r = requests.post(url, json=payload, timeout=(8, 15))
             r.raise_for_status()
             return True
         except Exception as e:
@@ -1097,7 +1128,7 @@ class APIClient:
         """GET /api/data du serveur Node V2 (loom.db) : source de vérité hybride."""
         try:
             import requests
-            r = requests.get(DATA_V2_URL, timeout=20)
+            r = requests.get(DATA_V2_URL, timeout=(8, 20))
             r.raise_for_status()
             j = r.json()
             return j.get("events", []) if isinstance(j, dict) else j
@@ -1110,7 +1141,7 @@ class APIClient:
         Retourne {added, updated, duplicates} ou None si indisponible (fallback backend Python)."""
         try:
             import requests
-            r = requests.post(EVENTS_URL, json=events, timeout=90)
+            r = requests.post(EVENTS_URL, json=events, timeout=(8, 60))
             r.raise_for_status()
             return r.json()
         except Exception as e:
@@ -1151,15 +1182,34 @@ def stamp_heartbeat(total: int = 0, new: int = 0, merged: int = 0, api_client: "
 
 
 # --- DÉDUPLICATION ---
+# Empreinte unique d'un événement = url canonique + hash du titre normalisé (+ id stable label|year|who).
+# JAMAIS de comparaison "date_article > max_date" : un article du soir daté YYYY-MM-DD (sans heure)
+# ne doit pas être rejeté par ce critère.
+
+def canonical_url(u: Any) -> str:
+    u = re.sub(r"^https?://(www\.)?", "", str(u or "").strip().lower())
+    return u.split("?")[0].split("#")[0].rstrip("/")
+
+
+def title_fingerprint(t: Any) -> str:
+    t = re.sub(r"[^a-z0-9àâäéèêëîïôöùûüç]+", " ", str(t or "").lower()).strip()
+    return hashlib.sha1(t.encode("utf-8")).hexdigest()[:16]
+
 
 def is_duplicate(new_event: Dict[str, Any], existing_events: List[Dict[str, Any]]) -> bool:
     new_id = new_event.get("id") or compute_event_id(
         new_event.get("label", ""), new_event.get("year", 0), new_event.get("whoWhat"))
+    new_url = canonical_url(new_event.get("source_url") or new_event.get("url"))
+    new_fp = title_fingerprint(new_event.get("label") or new_event.get("title"))
     for event in existing_events:
         ev_id = event.get("id") or compute_event_id(
             event.get("label", ""), event.get("year", 0), event.get("whoWhat"))
         if new_id == ev_id:
             return True
+        if new_url and new_url != "#" and new_url == canonical_url(event.get("source_url") or event.get("url")):
+            return True  # même url canonique = même fait
+        if new_fp and new_fp == title_fingerprint(event.get("label") or event.get("title")):
+            return True  # même titre normalisé = même fait
     return False
 
 
@@ -1384,6 +1434,14 @@ def run_sentinel_cycle(api_client: APIClient = None, storage: LocalStorage = Non
     # 5. HEARTBEAT : la métrique MAJ du flux avance à CHAQUE cycle (POST /api/heartbeat),
     #    même quand aucun nouvel événement n'a été trouvé.
     stamp_heartbeat(total=len(all_data), new=len(new_events), merged=len(updates), api_client=api_client)
+    # 6. Export lissé loom_data.json (racine + v2/web/public + dist si présent) à CHAQUE cycle,
+    #    même sans nouvel événement : cycle_timestamp / last_scan reflètent la santé réelle du démon.
+    try:
+        import subprocess
+        subprocess.run(["node", str(PROJECT_ROOT / "db" / "export_snapshot.js")],
+                       cwd=str(PROJECT_ROOT), capture_output=True, timeout=120)
+    except Exception as e:
+        logger.warning(f"[CYCLE] export snapshot en échec (ignoré, heartbeat déjà posé) : {e}")
     all_data.sort(key=lambda x: x.get("year", 0))
 
     logger.info(f"[CYCLE] Total: {len(all_data)} événements")
@@ -1497,21 +1555,28 @@ def factcheck(ev):
 
 
 
-def continuous_scan(interval: int = None):
-    """Exécute des cycles en continu"""
+def continuous_scan(interval: int = None, stop_flag: Optional[Dict[str, bool]] = None):
+    """Boucle principale H24 : while True + interception globale des exceptions par cycle,
+    pause calibrée entre deux cycles (interruptible par signal pour un arrêt propre)."""
     interval = interval or SCAN_INTERVAL
-    logger.info(f"🔄 Mode continu activé (intervalle: {interval}s)")
+    logger.info(f"🔄 Mode continu H24 activé (intervalle: {interval}s)")
 
     while True:
+        if stop_flag and stop_flag.get("flag"):
+            logger.info("⏹️ Arrêt demandé (signal) — sortie de boucle propre")
+            break
         try:
             run_sentinel_cycle()
         except KeyboardInterrupt:
-            logger.info("⏹️ Arrêt demandé")
+            logger.info("⏹️ Arrêt demandé (Ctrl+C)")
             break
         except Exception as e:
-            logger.error(f"[CONTINUOUS] Erreur : {e}")
+            # aucune exception ne doit tuer la boucle H24
+            logger.error(f"[CONTINUOUS] Erreur cycle (ignorée, on continue) : {e}")
 
         for i in range(interval, 0, -1):
+            if stop_flag and stop_flag.get("flag"):
+                break
             sys.stdout.write(f"\r⏳ Prochain scan dans {i}s...")
             sys.stdout.flush()
             time.sleep(1)
@@ -1519,6 +1584,20 @@ def continuous_scan(interval: int = None):
 
 
 if __name__ == "__main__":
-    logger.info("🎯 Mode: Cycle unique — Sentinel Exocortex %s", VERSION)
-    data = run_sentinel_cycle()
-    logger.info(f"💾 Miroir local: {LOCAL_DATA_FILE} ({len(data)} événements)")
+    import signal
+    _stop = {"flag": False}
+
+    def _handle_signal(signum, frame):
+        logger.info(f"⏹️ Signal {signum} reçu — arrêt propre après le cycle en cours")
+        _stop["flag"] = True
+
+    signal.signal(signal.SIGTERM, _handle_signal)
+    signal.signal(signal.SIGINT, _handle_signal)
+
+    if os.environ.get("SENTINEL_ONCE", "0") == "1":
+        logger.info("🎯 Mode: Cycle unique — Sentinel Exocortex %s", VERSION)
+        data = run_sentinel_cycle()
+        logger.info(f"💾 Miroir local: {LOCAL_DATA_FILE} ({len(data)} événements)")
+    else:
+        logger.info("🎯 Mode: continu H24 — Sentinel Exocortex %s (SENTINEL_ONCE=1 pour un cycle unique)", VERSION)
+        continuous_scan(stop_flag=_stop)

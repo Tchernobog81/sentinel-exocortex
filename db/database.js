@@ -21,9 +21,10 @@ function open() {
   if (_db) return _db;
   fs.mkdirSync(DATA_DIR, { recursive: true });
   const db = new Database(DB_PATH);
-  db.pragma('journal_mode = WAL');
+  db.pragma('journal_mode = WAL');       // aucun verrouillage concurrent démon/exportateur sur volume externe
+  db.pragma('synchronous = NORMAL');     // sûr en WAL, beaucoup plus rapide sur /Volumes externe
   db.pragma('foreign_keys = ON');
-  db.pragma('busy_timeout = 8000'); // attendre plutôt que planter si un autre processus écrit (évite les 500 SQLITE_BUSY)
+  db.pragma('busy_timeout = 15000'); // attendre plutôt que planter si un autre processus écrit (évite les 500 SQLITE_BUSY)
   sqliteVec.load(db);
   db.exec(`
     CREATE TABLE IF NOT EXISTS events (

@@ -406,8 +406,11 @@ export default function LoomCore({ envelope, events, allEvents, filters, setFilt
           <h2 className="text-lg font-black uppercase pr-8" style={{ color: selected.groupColor }}>{selected.title}</h2>
           <div className="flex gap-3 items-center flex-wrap text-[10px] text-zinc-500 uppercase mt-1 mb-2">
             <span className={`px-2 py-0.5 rounded border ${isFiction(selected) ? 'border-fuchsia-400/60 text-fuchsia-300 bg-fuchsia-500/10' : 'border-cyan-500/50 text-neon-cyan bg-cyan-500/10'}`}>
-              {isFiction(selected) ? '🔮 FICTION / PROSPECTIVE' : '✓ FAIT AVÉRÉ'}{selected.group ? ` · ${selected.group}` : ''}
+              {isFiction(selected) ? '🔮 FICTION / PROSPECTIVE' : '✓ FAIT AVÉRÉ'}
             </span>
+            {selected.group && (
+              <span className="px-2 py-0.5 rounded border border-zinc-700 text-zinc-400">{selected.group}</span>
+            )}
             <span>Source: <b className="text-zinc-300">{selected.source || 'N/A'}</b></span>
             {(selected.url || selected.source_url) && (
               <a href={selected.url || selected.source_url} target="_blank" rel="noreferrer" className="text-neon-cyan hover:underline normal-case">source primaire ↗</a>
