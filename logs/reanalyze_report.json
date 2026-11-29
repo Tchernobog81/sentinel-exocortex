@@ -1,0 +1,24 @@
+{
+ "ts": "2026-11-29T19:03:01.672849+00:00",
+ "mode": "apply",
+ "audited": 1004,
+ "revectorisation": {
+  "reused_dump": "/Users/tcherno/.vibe/logs/session/unified/589ce65a-a41c-e0b3-9797-47887cb6adf3/scratchpad/vecs.json"
+ },
+ "doublons_fusionnés": 29,
+ "ponts_recalculés": 15,
+ "références_mortes_purgées": 16,
+ "fts5_rows": "975",
+ "export": [
+  "export depuis loom.db : 971 événements",
+  "lean: -52 lien(s) orphelin(s), +12 lien(s) symétrisé(s), 191 points Fiction lissés (EMA)",
+  "écrit: loom_data.json",
+  "écrit: v2/web/public/loom_data.json"
+ ],
+ "events_après": 975,
+ "brins_canonisés": 0,
+ "futurs_rattachés_FICTION": 0,
+ "dates_FICTION_corrigées": 0,
+ "bornes_KPI_corrigées": 0,
+ "champs_remplis": 0
+}

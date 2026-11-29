@@ -26,3 +26,15 @@
 - `./scripts/sovereign-ctl.sh status|stop|lan-only|clean-audit|deploy`.
 - Audit statique headless : playwright (python) -> `dist/audit.html` + `dist/audit-report.txt` injecté
   dans `dist/index.html` (`#loom-static-audit`, bloc masqué) via `scripts/inject-audit.mjs` (postbuild).
+
+## Contrat formel déterministe (arbitre froid IASN — v3.2.0)
+- **RÈGLE IMPÉRATIVE** : à chaque modification de données (`loom.db` / `dist/loom_data.json`),
+  build, réanalyse ou quarantaine Steri-Net, exécuter `./scripts/sovereign-ctl.sh verify-contract`
+  (arbitre Python sans token LLM : `sentinel/formal_contract.py`) qui prouve les **8 invariants**
+  INV-1..INV-8 (chronologie & `canonical_year` vs `ingested_at`, zéro valeur manquante, brins
+  canoniques, symétrie `Fiction ↔ Avéré` 100 %, bornes KPI, frontière `MAINTENANT`, alignement
+  `sqlite-vec`+FTS5, compacité Lean du JSON). Code de sortie non nul au moindre écart.
+- La spécification formelle Lean 4 de référence est `specs/loom_invariants.lean` ; si `lean`/`lake`
+  est installé, `verify-contract` la compile, sinon l'arbitre Python en est la preuve exécutable.
+- Réanalyse intégrale idempotente : `python3 sentinel/reanalyze_all.py --apply`
+  (bilan dans `logs/reanalyze_report.json`).

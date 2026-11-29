@@ -254,6 +254,8 @@ function leanPass(events) {
   const DROP = new Set(['summary', 'remedy_text', 'poison_text', 'final_note', 'img', 'raw', 'embedding', 'vector', 'raw_html',
     'remedy_percent', 'poison_percent',            // doublons de pharmakon_*_percent
     'singularity_index',                            // recalculé côté front (champ global)
+    'source',                                       // v3.2.0 : doublon mort de whoWhat (front ne lit que whoWhat)
+    'title', 'source_url',                          // v3.2.0 : doublons morts de label/url (front ne lit que label/url)
     'apocalypse_clock_seconds', 'ema_clock_minutes', 'raw_clock_seconds']); // dérivés horloge (doomsday_minutes suffit)
   const light = events.map(e => {
     const o = {};

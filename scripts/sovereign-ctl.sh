@@ -253,6 +253,13 @@ case "${1:-status}" in
   daemon-stop)    daemon_stop ;;
   daemon-restart) daemon_stop; sleep 2; daemon_start ;;
   daemon-logs)    say "--- 40 dernières lignes de $DAEMON_LOG ---"; tail -n 40 "$DAEMON_LOG" 2>/dev/null || say "(log absent)" ;;
+  verify-contract)
+    # v3.2.0 : arbitre formel FROID (doctrine IASN, sans token LLM) — 8 invariants sur
+    # loom.db + dist/loom_data.json, spec Lean 4 dans specs/loom_invariants.lean.
+    PY="$(command -v python3 || true)"
+    say "arbitre formel: sentinel/formal_contract.py (spec: specs/loom_invariants.lean)"
+    "$PY" "$ROOT/sentinel/formal_contract.py"
+    ;;
   *)
-    echo "usage: $0 {start|lan-only|stop|status|clean-audit|deploy|daemon-start|daemon-stop|daemon-restart|daemon-logs}"; exit 2;;
+    echo "usage: $0 {start|lan-only|stop|status|clean-audit|deploy|verify-contract|daemon-start|daemon-stop|daemon-restart|daemon-logs}"; exit 2;;
 esac
