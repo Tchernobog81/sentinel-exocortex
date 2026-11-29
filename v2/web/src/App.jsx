@@ -66,11 +66,15 @@ export default function App() {
     const off = Object.keys(filters).filter(k => filters[k] === false);
     let evs = off.length ? events.filter(e => !off.includes(e.category)) : events;
     if (memetic.noiseRatio < 100) {
-      // ratio bruit marketing / signal cinétique : on garde les signaux cinétiques + une fraction du reste
+      // ratio bruit marketing / signal cinétique : on garde les signaux cinétiques + une fraction du reste.
+      // Les œuvres Fiction et jalons prospectifs (> aujourd'hui) ne sont JAMAIS tronqués par ce filtre.
+      const nowY = new Date().getFullYear();
+      const isPros = e => /fiction|imaginaire/i.test((e.category || '') + ' ' + (e.group || '')) || (e.year || 0) > nowY;
       const kinetic = evs.filter(e => e.is_kinetic_signal);
-      const rest = evs.filter(e => !e.is_kinetic_signal);
+      const fic = evs.filter(e => !e.is_kinetic_signal && isPros(e));
+      const rest = evs.filter(e => !e.is_kinetic_signal && !isPros(e));
       const keep = Math.round(rest.length * (100 - memetic.noiseRatio) / 100);
-      evs = [...kinetic, ...rest.slice(0, keep)];
+      evs = [...kinetic, ...fic, ...rest.slice(0, keep)];
     }
     return evs;
   }, [events, filters, memetic.noiseRatio]);

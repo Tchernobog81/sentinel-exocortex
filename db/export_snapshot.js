@@ -92,6 +92,7 @@ function tsToYear(ts) {
 
 function leanPass(events) {
   let orphanRemoved = 0, linksSymmetrized = 0;
+  const nowYear = tsToYear(new Date().toISOString());
   for (const e of events) {
     const xy = tsToYear(e.timestamp);
     if (xy != null && isFinite(xy)) {
@@ -100,6 +101,11 @@ function leanPass(events) {
       if (!e.date) e.date = String(e.timestamp).slice(0, 10);
     } else if (typeof e.x_year === 'number' && isFinite(e.x_year)) {
       e.year = e.x_year;
+    }
+    // v3.0.6 : aucun fait ne peut être daté du futur — tout jalon x_year > MAINTENANT
+    // est un prospectif, rattaché au brin FICTION / IMAGINAIRE (seul brin autorisé > now).
+    if (isFinite(e.year) && e.year > nowYear + 1e-9 && !/imaginaire|fiction/i.test(e.category || '')) {
+      e.category = '🔮 IMAGINAIRE';
     }
     if (!isFinite(+e.value) || e.value == null) e.value = 1000;
     e.value = Math.min(60000, Math.max(0, Number(e.value) || 0));

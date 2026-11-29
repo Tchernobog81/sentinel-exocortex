@@ -15,13 +15,17 @@ export const XMAX = 2110;
 export const SYN_COLOR = '#f8fafc';
 // État initial immuable du graphe (clic sur [TOUT]) : fenêtre 1900 -> aujourd'hui + marge droite ~2%
 // après MAINTENANT (ligne jaune et événements 2026 lisibles, non collés au bord)
-const NOW_YEAR0 = new Date().getFullYear() + new Date().getMonth() / 12;
+// Année décimale EXACTE du moment présent (ex. 29 nov 2026 -> 2026.912), pas le 1er du mois :
+// la frontière MAINTENANT et les événements du jour courant doivent rester du côté factuel.
+const _nowD = new Date();
+const _y0 = _nowD.getUTCFullYear();
+const NOW_YEAR = _y0 + (_nowD.getTime() - Date.UTC(_y0, 0, 1)) / (Date.UTC(_y0 + 1, 0, 1) - Date.UTC(_y0, 0, 1));
+const NOW_YEAR0 = NOW_YEAR;
 const SPAN0 = NOW_YEAR0 - 1900;
 export const INITIAL_VIEW_STATE = Object.freeze({
   win: Object.freeze({ x0: 1900, x1: NOW_YEAR0 + 0.02 * SPAN0 }),
   zoomMode: 'x',
 });
-const NOW_YEAR = new Date().getFullYear() + new Date().getMonth() / 12;
 
 const OW = 1000, OH = 400;   // viewBox oscilloscope
 const SW = 1000, SH = 100;   // viewBox sismographe
@@ -203,7 +207,10 @@ export default function OscilloScope({ events, allEvents, win, setWin, hidden, h
 
   // ---------- modèle de courbes ----------
   const model = useMemo(() => {
-    const nonClock = allEvts.filter(e => !isClockEv(e)).sort((a, b) => (a.year || 0) - (b.year || 0));
+    // v3.0.6 : frontière temporelle stricte — aucun événement FACTUEL daté > MAINTENANT
+    // n'entre dans les séries empiriques (SINGULARITÉ comprise). Seuls les jalons
+    // Fiction/prospectifs peuvent exister à droite de nowYear (tracés en pointillés).
+    const nonClock = allEvts.filter(e => !isClockEv(e) && (F(e.year) ?? 0) <= NOW_YEAR).sort((a, b) => (a.year || 0) - (b.year || 0));
     const byYear = {};
     for (const e of nonClock) {
       const y = Math.floor(F(e.year) ?? 0);
@@ -247,7 +254,11 @@ export default function OscilloScope({ events, allEvents, win, setWin, hidden, h
     const byGroup = {};
     for (const e of evts) {
       if (isClockEv(e)) continue;
-      (byGroup[e.group] ||= { color: e.groupColor || '#9ca3af', pts: [] }).pts.push([F(e.year), yOf(e), e]);
+      const x = F(e.year);
+      if (x == null) continue;
+      // les faits s'arrêtent à MAINTENANT ; la Fiction conserve ses jalons prospectifs (> nowYear)
+      if (!isFictionEv(e) && x > NOW_YEAR) continue;
+      (byGroup[e.group] ||= { color: e.groupColor || '#9ca3af', pts: [] }).pts.push([x, yOf(e), e]);
     }
     for (const g of Object.keys(byGroup)) {
       byGroup[g].pts.sort((a, b) => a[0] - b[0]);
@@ -341,27 +352,54 @@ export default function OscilloScope({ events, allEvents, win, setWin, hidden, h
   }, [win, range, yView]);
 
   // ---------- courbes ----------
-  // v3.0.5 : AUCUN filtrage des sommets sur [x0, x1] — chaque courbe est tracée sur toute sa
-  // série triée, prolongée par paliers jusqu'aux bords de la fenêtre (gauche: 1er point,
-  // droite: dernier point -> max(MAINTENANT, x1)) pour qu'aucun brin ne s'interrompe dans
-  // le vide. Le découpage propre aux bords est assuré par le <clipPath> SVG (zone de tracé).
+  // v3.0.6 : cohérence temporelle stricte.
+  // - AUCUN filtrage des sommets sur [x0, x1] : chaque courbe est tracée sur toute sa série
+  //   triée, avec palier gauche jusqu'au bord de la fenêtre (aucun brin ne s'interrompt dans
+  //   le vide) ; découpage propre aux bords par le <clipPath> SVG.
+  // - Courbes FACTUELLES (et SINGULARITÉ) : arrêt NET sur la verticale MAINTENANT
+  //   (x = NOW_YEAR) — aucun plateau horizontal futur, aucun point > nowYear.
+  // - Brin FICTION / PROSPECTIVE : trait plein jusqu'à MAINTENANT, puis pointillés
+  //   (stroke-dasharray) reliant UNIQUEMENT les jalons prospectifs réels, arrêtés
+  //   exactement sur le dernier jalon (jamais de trait plat jusqu'au bord droit).
   const curves = useMemo(() => {
-    const extend = pts => {
-      if (!pts.length) return pts;
-      const first = pts[0], last = pts[pts.length - 1];
-      const right = Math.max(NOW_YEAR, win.x1);
-      const out = pts.map(p => [sx(p[0]), sy(p[1])]);
-      if (first[0] > win.x0) out.unshift([sx(win.x0), sy(first[1])]);       // palier gauche jusqu'au bord
-      if (last[0] < right) out.push([sx(right), sy(last[1])]);             // palier droit jusqu'à MAINTENANT
-      return out;
-    };
     const out = [];
+    const ficDash = [];
     for (const [g, gc] of Object.entries(model.byGroup)) {
       if (hidden[g]) continue;
-      out.push({ g, color: gc.color, d: pathFrom(extend(gc.pts)) });
+      const fic = /fiction/i.test(g);
+      const pts = gc.pts; // [xYear, y, e] triés par x croissant
+      if (fic) {
+        const past = pts.filter(p => p[0] <= NOW_YEAR);
+        const future = pts.filter(p => p[0] > NOW_YEAR);
+        if (past.length) {
+          const pp = past.map(p => [sx(p[0]), sy(p[1])]);
+          const last = past[past.length - 1], first = past[0];
+          if (last[0] < NOW_YEAR) pp.push([sx(NOW_YEAR), sy(last[1])]);   // palier jusqu'à MAINTENANT
+          if (first[0] > win.x0) pp.unshift([sx(win.x0), sy(first[1])]);  // palier gauche
+          out.push({ g, color: gc.color, d: pathFrom(pp) });
+        }
+        if (future.length) {
+          const anchor = past.length ? past[past.length - 1] : null;
+          const ay = anchor ? sy(anchor[1]) : sy(model.synPts.length ? model.synPts[model.synPts.length - 1][1] : 0);
+          const fp = [[sx(NOW_YEAR), ay], ...future.map(p => [sx(p[0]), sy(p[1])])]; // jusqu'au dernier jalon, pas au bord
+          ficDash.push({ g, color: gc.color, d: pathFrom(fp) });
+        }
+        continue;
+      }
+      // courbe factuelle : arrêt net à MAINTENANT
+      const pp = pts.map(p => [sx(p[0]), sy(p[1])]);
+      const first = pts[0], last = pts[pts.length - 1];
+      if (first && first[0] > win.x0) pp.unshift([sx(win.x0), sy(first[1])]);
+      if (last && last[0] < NOW_YEAR) pp.push([sx(NOW_YEAR), sy(last[1])]);
+      out.push({ g, color: gc.color, d: pathFrom(pp) });
     }
-    const synD = pathFrom(extend(model.synPts));
-    return { groups: out, synD };
+    // SINGULARITÉ : idem, arrêt net à MAINTENANT (synPts déjà filtrés <= NOW_YEAR côté modèle)
+    const synPts = model.synPts;
+    const syn = synPts.map(p => [sx(p[0]), sy(p[1])]);
+    const firstS = synPts[0], lastS = synPts[synPts.length - 1];
+    if (firstS && firstS[0] > win.x0) syn.unshift([sx(win.x0), sy(firstS[1])]);
+    if (lastS && lastS[0] < NOW_YEAR) syn.push([sx(NOW_YEAR), sy(lastS[1])]);
+    return { groups: out, ficDash, synD: pathFrom(syn) };
   }, [model, win, hidden, sx, sy]);
 
   // ---------- points de hit triés par X (recherche dichotomique) ----------
@@ -674,6 +712,7 @@ export default function OscilloScope({ events, allEvents, win, setWin, hidden, h
   const presets = useMemo(() => [
     ['TOUT', INITIAL_VIEW_STATE.win],                                   // reset complet : 1900 -> aujourd'hui
     ['ARCHIVES <1900', { x0: XMIN, x1: 1900 }],                          // jalons antiques / projections lointaines
+    ['PROSPECTIVE >2026', { x0: 2025, x1: XMAX }],                       // fenêtre 2025 -> horizon prospectif (pointillés)
     ['2025–2026', { x0: 2025, x1: 2027 }],
     ['30J', { x0: NOW_YEAR - 30 / 365.25, x1: NOW_YEAR + 2 / 365.25 }],
     ['7J', { x0: NOW_YEAR - 7 / 365.25, x1: NOW_YEAR + 2 / 365.25 }],
@@ -720,7 +759,7 @@ export default function OscilloScope({ events, allEvents, win, setWin, hidden, h
           <g clipPath="url(#loom-osc-clip)" pointerEvents="none">
             {/* courbe mère SINGULARITÉ : dégradé vertical, tracé pur (pas de filtre) */}
             {curves.synD && (
-              <path className="loom-synfill" d={curves.synD + ` L ${sx(Math.max(NOW_YEAR, win.x1)).toFixed(2)} ${(OH - PAD.b).toFixed(2)} L ${sx(win.x0).toFixed(2)} ${(OH - PAD.b).toFixed(2)} Z`} fill="url(#synFill)" stroke="none" />
+              <path className="loom-synfill" d={curves.synD + ` L ${sx(NOW_YEAR).toFixed(2)} ${(OH - PAD.b).toFixed(2)} L ${sx(win.x0).toFixed(2)} ${(OH - PAD.b).toFixed(2)} Z`} fill="url(#synFill)" stroke="none" />
             )}
             {/* courbes des brins : 1.5px, sans drop-shadow */}
             {curves.groups.map(c => (
@@ -731,6 +770,12 @@ export default function OscilloScope({ events, allEvents, win, setWin, hidden, h
               <path className="loom-curve loom-syn" data-group="SYN" d={curves.synD} fill="none" stroke={SYN_COLOR} strokeWidth="1.5"
                     opacity={dim('SYN') ? 0.18 : 1} />
             )}
+            {/* v3.0.6 : segment prospectif FICTION au-delà de MAINTENANT — pointillés télémétriques,
+                arrêtés sur le dernier jalon prospectif réel (jamais de plateau jusqu'au bord) */}
+            {curves.ficDash.map(c => (
+              <path key={'dash' + c.g} className="loom-curve loom-fic-dash" data-group={c.g} d={c.d} fill="none"
+                    stroke={c.color} strokeWidth="1.5" strokeDasharray="5 4" opacity="0.75" />
+            ))}
           </g>
           {/* MAINTENANT */}
           {nowX != null && F(nowX) != null && (
