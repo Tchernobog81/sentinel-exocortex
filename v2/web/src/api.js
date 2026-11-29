@@ -60,6 +60,15 @@ for (const [c, g] of Object.entries({
   '🔮 IMAGINAIRE': '🎬 FICTION', '⏰ HORLOGE': "⏰ HORLOGE DE L'APOCALYPSE",
 })) GROUP_OF[c] = g;
 
+// Année décimale exacte depuis un timestamp ISO (YYYY-MM-DDTHH:MM:SSZ -> 2026.912...).
+// Utilisée pour la position horizontale x des événements (supprime les artefacts "2026.0").
+export function tsToYear(ts) {
+  const t = new Date(ts);
+  if (isNaN(t.getTime())) return null;
+  const y = t.getUTCFullYear();
+  return y + (t.getTime() - Date.UTC(y, 0, 1)) / (Date.UTC(y + 1, 0, 1) - Date.UTC(y, 0, 1));
+}
+
 export function mapEnvelope(events) {
   const clocks = events.filter(e => e.category === '⏰ HORLOGE' && e.doomsday_minutes != null).sort((a, b) => (b.year || 0) - (a.year || 0));
   const apocalypse_clock_seconds = clocks.length ? Math.round(clocks[0].doomsday_minutes * 60) : 85;
@@ -74,10 +83,14 @@ export function mapEnvelope(events) {
     generated_at: new Date().toISOString(),
     events: events.map(e => {
       const group = GROUP_OF[e.category] || e.category || 'AUTRE';
+      const ts = e.timestamp || new Date((e.year || 1970), 0, 1).toISOString();
+      // x précis : x_year exporté (4 décimales) ou année décimale du timestamp ISO ; year entier en secours
+      const year = (typeof e.x_year === 'number' && isFinite(e.x_year)) ? e.x_year
+                 : (tsToYear(ts) ?? e.year);
       return {
         id: e.id || `evt-${e.year}-${(e.label || '').slice(0, 12)}`,
-        timestamp: e.timestamp || new Date((e.year || 1970), 0, 1).toISOString(),
-        year: e.year, category: CAT_FILTER[e.category] || e.category || 'Autre', group,
+        timestamp: ts,
+        year, category: CAT_FILTER[e.category] || e.category || 'Autre', group,
         groupColor: GROUP_COLOR[group] || '#9ca3af', title: e.label, description: e.description || '',
         url: e.url || '', source: e.whoWhat || '',
         impact_score: Math.round(Math.min(1, (e.value || 1000) / 49000) * 100) / 100,

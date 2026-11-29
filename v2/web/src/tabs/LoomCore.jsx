@@ -224,7 +224,7 @@ export default function LoomCore({ envelope, events, allEvents, filters, setFilt
     const range = cur.x1 - cur.x0;
     const yr = e.year || 0;
     let half;
-    if (yr >= 2024) half = range > 0.5 ? 45 / 365.25 : range / 2;      // récent : ±45 j si fenêtre > 6 mois, sinon on recentre seul
+    if (yr >= 2024) half = range > 1 ? 180 / 365.25 : range / 2;         // récent : ±180 j (span ~1 an de contexte) si fenêtre > 1 an, sinon on recentre seul
     else half = Math.max(5, Math.min(range / 2, 25));                  // ancien : fenêtre proportionnelle (<= 50 ans de contexte)
     let x0 = yr - half, x1 = yr + half;
     if (x0 < XMIN) { x0 = XMIN; x1 = XMIN + 2 * half; }

@@ -341,18 +341,28 @@ export default function OscilloScope({ events, allEvents, win, setWin, hidden, h
   }, [win, range, yView]);
 
   // ---------- courbes ----------
+  // v3.0.5 : AUCUN filtrage des sommets sur [x0, x1] — chaque courbe est tracée sur toute sa
+  // série triée, prolongée par paliers jusqu'aux bords de la fenêtre (gauche: 1er point,
+  // droite: dernier point -> max(MAINTENANT, x1)) pour qu'aucun brin ne s'interrompe dans
+  // le vide. Le découpage propre aux bords est assuré par le <clipPath> SVG (zone de tracé).
   const curves = useMemo(() => {
-    const m = range * 0.02; // petite marge de culling
-    const inWin = p => p[0] != null && p[0] >= win.x0 - m && p[0] <= win.x1 + m;
+    const extend = pts => {
+      if (!pts.length) return pts;
+      const first = pts[0], last = pts[pts.length - 1];
+      const right = Math.max(NOW_YEAR, win.x1);
+      const out = pts.map(p => [sx(p[0]), sy(p[1])]);
+      if (first[0] > win.x0) out.unshift([sx(win.x0), sy(first[1])]);       // palier gauche jusqu'au bord
+      if (last[0] < right) out.push([sx(right), sy(last[1])]);             // palier droit jusqu'à MAINTENANT
+      return out;
+    };
     const out = [];
     for (const [g, gc] of Object.entries(model.byGroup)) {
       if (hidden[g]) continue;
-      const pts = gc.pts.filter(inWin).map(p => [sx(p[0]), sy(p[1])]);
-      out.push({ g, color: gc.color, d: pathFrom(pts) });
+      out.push({ g, color: gc.color, d: pathFrom(extend(gc.pts)) });
     }
-    const syn = model.synPts.filter(inWin).map(p => [sx(p[0]), sy(p[1])]);
-    return { groups: out, synD: pathFrom(syn) };
-  }, [model, win, hidden, sx, sy, range]);
+    const synD = pathFrom(extend(model.synPts));
+    return { groups: out, synD };
+  }, [model, win, hidden, sx, sy]);
 
   // ---------- points de hit triés par X (recherche dichotomique) ----------
   const sortedHits = useMemo(() => {
@@ -686,6 +696,10 @@ export default function OscilloScope({ events, allEvents, win, setWin, hidden, h
               <stop offset="0%" stopColor={SYN_COLOR} stopOpacity="0.30" />
               <stop offset="100%" stopColor={SYN_COLOR} stopOpacity="0" />
             </linearGradient>
+            {/* v3.0.5 : découpage natif des courbes aux bords de la zone de tracé */}
+            <clipPath id="loom-osc-clip">
+              <rect x={PAD.l} y={PAD.t} width={OW - PAD.l - PAD.r} height={OH - PAD.t - PAD.b} />
+            </clipPath>
           </defs>
           {/* grille + seuils : pointer-events none (ne bloquent jamais le pointerdown) */}
           <g pointerEvents="none">
@@ -702,19 +716,22 @@ export default function OscilloScope({ events, allEvents, win, setWin, hidden, h
             <text x={OW - PAD.r - 4} y={PAD.t + 10} textAnchor="end" fontSize="7.5" fill="rgba(251,191,36,0.55)" fontFamily="monospace" letterSpacing="1">SEUIL</text>
             <text x={OW - PAD.r - 4} y={PAD.t + (OH - PAD.t - PAD.b) * 0.04 - 3} textAnchor="end" fontSize="7.5" fill="rgba(239,68,68,0.6)" fontFamily="monospace" letterSpacing="1">ALERTE</text>
           </g>
-          {/* courbe mère SINGULARITÉ : dégradé vertical, tracé pur (pas de filtre) */}
-          {curves.synD && (
-            <path className="loom-synfill" d={curves.synD + ` L ${sx(win.x1).toFixed(2)} ${(OH - PAD.b).toFixed(2)} L ${sx(win.x0).toFixed(2)} ${(OH - PAD.b).toFixed(2)} Z`} fill="url(#synFill)" stroke="none" pointerEvents="none" />
-          )}
-          {/* courbes des brins : 1.5px, sans drop-shadow, pointer-events none */}
-          {curves.groups.map(c => (
-            <path key={c.g} className="loom-curve" data-group={c.g} d={c.d} fill="none" stroke={c.color} strokeWidth="1.5"
-                  opacity={dim(c.g) ? 0.18 : 1} pointerEvents="none" />
-          ))}
-          {curves.synD && (
-            <path className="loom-curve loom-syn" data-group="SYN" d={curves.synD} fill="none" stroke={SYN_COLOR} strokeWidth="1.5"
-                  opacity={dim('SYN') ? 0.18 : 1} pointerEvents="none" />
-          )}
+          {/* courbes tracées sur TOUTE leur série, découpées proprement aux bords par clipPath */}
+          <g clipPath="url(#loom-osc-clip)" pointerEvents="none">
+            {/* courbe mère SINGULARITÉ : dégradé vertical, tracé pur (pas de filtre) */}
+            {curves.synD && (
+              <path className="loom-synfill" d={curves.synD + ` L ${sx(Math.max(NOW_YEAR, win.x1)).toFixed(2)} ${(OH - PAD.b).toFixed(2)} L ${sx(win.x0).toFixed(2)} ${(OH - PAD.b).toFixed(2)} Z`} fill="url(#synFill)" stroke="none" />
+            )}
+            {/* courbes des brins : 1.5px, sans drop-shadow */}
+            {curves.groups.map(c => (
+              <path key={c.g} className="loom-curve" data-group={c.g} d={c.d} fill="none" stroke={c.color} strokeWidth="1.5"
+                    opacity={dim(c.g) ? 0.18 : 1} />
+            ))}
+            {curves.synD && (
+              <path className="loom-curve loom-syn" data-group="SYN" d={curves.synD} fill="none" stroke={SYN_COLOR} strokeWidth="1.5"
+                    opacity={dim('SYN') ? 0.18 : 1} />
+            )}
+          </g>
           {/* MAINTENANT */}
           {nowX != null && F(nowX) != null && (
             <g pointerEvents="none">

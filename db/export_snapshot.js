@@ -72,6 +72,81 @@ function exportFromJsonFallback() {
   return JSON.parse(fs.readFileSync(p, 'utf8'));
 }
 
+// ---------- Passe Lean v3.0.5 (loom.db -> loom_data.json) ----------
+// 1. x_year float précis (4 décimales) depuis le timestamp ISO complet ; `year` entier
+//    uniquement en secours quand aucune date précise n'existe (supprime les artefacts "2026.0").
+// 2. Bornes anti-NaN : value bornée, impact_score / singularity_index dans [0,1],
+//    événements à date aberrante (hors [-2700, 2110]) écartés, tri strict chronologique.
+// 3. Courbe Fiction : indice cumulatif lissé (EMA alpha=0.35) trié par x_year croissant —
+//    plus de chute verticale artificielle entre deux œuvres (ex. Problème à trois corps / Avatar).
+// 4. Intégrité référentielle : zéro lien orphelin (realLabel sans cible, predictedBy sans
+//    fiction, related_ids hors ids connus), liens Fiction<->Avéré rendus strictement
+//    bidirectionnels, listes dédupliquées.
+function tsToYear(ts) {
+  if (!ts || typeof ts !== 'string') return null;
+  const t = new Date(ts);
+  if (isNaN(t.getTime())) return null;
+  const y = t.getUTCFullYear();
+  return y + (t.getTime() - Date.UTC(y, 0, 1)) / (Date.UTC(y + 1, 0, 1) - Date.UTC(y, 0, 1));
+}
+
+function leanPass(events) {
+  let orphanRemoved = 0, linksSymmetrized = 0;
+  for (const e of events) {
+    const xy = tsToYear(e.timestamp);
+    if (xy != null && isFinite(xy)) {
+      e.x_year = Math.round(xy * 1e4) / 1e4;
+      e.year = e.x_year;
+      if (!e.date) e.date = String(e.timestamp).slice(0, 10);
+    } else if (typeof e.x_year === 'number' && isFinite(e.x_year)) {
+      e.year = e.x_year;
+    }
+    if (!isFinite(+e.value) || e.value == null) e.value = 1000;
+    e.value = Math.min(60000, Math.max(0, Number(e.value) || 0));
+    if (e.impact_score != null && isFinite(+e.impact_score)) e.impact_score = Math.min(1, Math.max(0, +e.impact_score));
+    if (e.singularity_index != null && isFinite(+e.singularity_index)) e.singularity_index = Math.min(1, Math.max(0, +e.singularity_index));
+  }
+  events = events.filter(e => isFinite(e.year) && e.year >= -2700 && e.year <= 2110);
+  events.sort((a, b) => (a.x_year ?? a.year) - (b.x_year ?? b.year)); // tri strict chronologique
+  // courbe Fiction : EMA cumulée (trajectoire lissée, monotone par construction)
+  const fic = events.filter(e => /imaginaire|fiction/i.test(e.category || ''));
+  let ema = null; const A = 0.35;
+  for (const e of fic) { ema = ema == null ? e.value : A * e.value + (1 - A) * ema; e.value = Math.round(ema); }
+  // relations Fiction <-> Avéré
+  const ids = new Set(events.map(e => e.id));
+  const byTitle = new Map();
+  for (const e of events) { const t = e.title || e.label; if (t && !byTitle.has(t)) byTitle.set(t, e); }
+  const ficTitles = new Set(fic.map(e => e.title || e.label));
+  const parseList = v => {
+    if (Array.isArray(v)) return v;
+    try { const p = JSON.parse(v || '[]'); return Array.isArray(p) ? p : []; } catch { return []; }
+  };
+  for (const e of events) {
+    const selfTitle = e.title || e.label;
+    if (e.realLabel) {
+      const target = byTitle.get(e.realLabel);
+      if (target && Math.abs((target.year || 0) - (e.realYear ?? target.year ?? 0)) <= 2) {
+        const pb = parseList(target.predictedBy);
+        if (!pb.includes(selfTitle)) { pb.push(selfTitle); linksSymmetrized++; }
+        target.predictedBy = pb;
+      } else { e.realLabel = null; e.realYear = null; orphanRemoved++; } // lien mort
+    }
+    if (e.predictedBy != null) {
+      const pb = parseList(e.predictedBy);
+      const clean = [...new Set(pb.filter(l => ficTitles.has(l)))];
+      orphanRemoved += pb.length - clean.length;
+      e.predictedBy = clean.length ? clean : null;
+    }
+    if (e.related_ids != null) {
+      const r = parseList(e.related_ids);
+      const clean = [...new Set(r.filter(id => ids.has(id)))];
+      orphanRemoved += r.length - clean.length;
+      e.related_ids = clean.length ? clean : null;
+    }
+  }
+  return { events, orphanRemoved, linksSymmetrized, fictionPoints: fic.length };
+}
+
 (async () => {
   let events;
   try {
@@ -82,15 +157,23 @@ function exportFromJsonFallback() {
     console.warn('DB indisponible, fallback JSON:', e.message);
     events = exportFromJsonFallback();
   }
+  // --- Passe Lean : x_year précis, tri strict, EMA Fiction, relations nettoyées ---
+  const lean = leanPass(events);
+  events = lean.events;
+  console.log(`lean: -${lean.orphanRemoved} lien(s) orphelin(s), +${lean.linksSymmetrized} lien(s) symétrisé(s), ${lean.fictionPoints} points Fiction lissés (EMA)`);
   // --- Allègement du snapshot : aucun vecteur/champ interne, doublons supprimés, JSON compact ---
   // Le front PWA ne consomme pas : summary (doublon de description), remedy_text/poison_text
   // (non mappés), final_note (non mappé), title/source/source_url (doublons de label/whoWhat/url),
   // img, raw, et aucun embedding/vecteur. On ne garde que les champs lus par v2/web/src.
-  const DROP = new Set(['summary', 'remedy_text', 'poison_text', 'final_note', 'img', 'raw', 'embedding', 'vector', 'raw_html']);
+  const DROP = new Set(['summary', 'remedy_text', 'poison_text', 'final_note', 'img', 'raw', 'embedding', 'vector', 'raw_html',
+    'remedy_percent', 'poison_percent',            // doublons de pharmakon_*_percent
+    'singularity_index',                            // recalculé côté front (champ global)
+    'apocalypse_clock_seconds', 'ema_clock_minutes', 'raw_clock_seconds']); // dérivés horloge (doomsday_minutes suffit)
   const light = events.map(e => {
     const o = {};
     for (const [k, v] of Object.entries(e)) {
       if (DROP.has(k)) continue;
+      if (v == null || v === '' || (Array.isArray(v) && v.length === 0)) continue; // aucun champ vide/null inutile
       if (k === 'title' && 'label' in e && v === e.label) continue;
       if (k === 'source' && 'whoWhat' in e && v === e.whoWhat) continue;
       if (k === 'source_url' && 'url' in e && v === e.url) continue;
