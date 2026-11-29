@@ -251,6 +251,10 @@ export default function OscilloScope({ events, allEvents, win, setWin, hidden, h
       if (s == null) return F(e.value) ?? 0;
       return s * (rMap[e.group]?.[yy] ?? 1);
     };
+    // v3.1.4 : yOfEv — FICTION = valeur (EMA export) des DEUX côtés de MAINTENANT (sinon
+    // yOf retombe sur la valeur brute côté futur, synMap étant filtré à nowYear -> chute
+    // verticale artificielle à la jonction). Les faits gardent yOf (scalé synMap x rMap).
+    const yOfEv = e => isFictionEv(e) ? (F(e.value) ?? 0) : yOf(e);
     const byGroup = {};
     for (const e of evts) {
       if (isClockEv(e)) continue;
@@ -258,13 +262,16 @@ export default function OscilloScope({ events, allEvents, win, setWin, hidden, h
       if (x == null) continue;
       // les faits s'arrêtent à MAINTENANT ; la Fiction conserve ses jalons prospectifs (> nowYear)
       if (!isFictionEv(e) && x > NOW_YEAR) continue;
-      (byGroup[e.group] ||= { color: e.groupColor || '#9ca3af', pts: [] }).pts.push([x, yOf(e), e]);
+      // v3.1.4 : FICTION utilise sa valeur (EMA export) directement des DEUX côtés de
+      // MAINTENANT — sinon yOf retombe sur la valeur brute côté futur (synMap filtré à
+      // nowYear) et provoque une chute verticale artificielle à la jonction.
+      (byGroup[e.group] ||= { color: e.groupColor || '#9ca3af', pts: [] }).pts.push([x, yOfEv(e), e]);
     }
     for (const g of Object.keys(byGroup)) {
       byGroup[g].pts.sort((a, b) => a[0] - b[0]);
       byGroup[g].xs = byGroup[g].pts.map(p => p[0]); // axe X pré-extrait pour la recherche dichotomique
     }
-    return { synPts, byGroup, yOf };
+    return { synPts, byGroup, yOf, yOfEv };
   }, [allEvts, evts]);
 
   // ---------- échelles ----------
@@ -369,19 +376,28 @@ export default function OscilloScope({ events, allEvents, win, setWin, hidden, h
       const fic = /fiction/i.test(g);
       const pts = gc.pts; // [xYear, y, e] triés par x croissant
       if (fic) {
+        // v3.1.4 : série unifiée (historiques + prospectifs) triée par x ; interpolation
+        // linéaire de y à x=nowYear entre le dernier point <= now et le premier > now.
+        // Les deux segments partagent EXACTEMENT le même point de jonction (jx, jy) :
+        // zéro décrochage vertical à MAINTENANT.
         const past = pts.filter(p => p[0] <= NOW_YEAR);
         const future = pts.filter(p => p[0] > NOW_YEAR);
+        let yNow;
+        if (past.length && future.length) {
+          const a = past[past.length - 1], b = future[0];
+          const t = (NOW_YEAR - a[0]) / Math.max(1e-9, b[0] - a[0]);
+          yNow = a[1] + t * (b[1] - a[1]);
+        } else if (past.length) yNow = past[past.length - 1][1];
+        else yNow = future.length ? future[0][1] : 0;
+        const jx = sx(NOW_YEAR), jy = sy(yNow);
         if (past.length) {
           const pp = past.map(p => [sx(p[0]), sy(p[1])]);
-          const last = past[past.length - 1], first = past[0];
-          if (last[0] < NOW_YEAR) pp.push([sx(NOW_YEAR), sy(last[1])]);   // palier jusqu'à MAINTENANT
-          if (first[0] > win.x0) pp.unshift([sx(win.x0), sy(first[1])]);  // palier gauche
+          pp.push([jx, jy]);                                                  // jonction à MAINTENANT
+          if (past[0][0] > win.x0) pp.unshift([sx(win.x0), sy(past[0][1])]);  // palier gauche
           out.push({ g, color: gc.color, d: pathFrom(pp) });
         }
         if (future.length) {
-          const anchor = past.length ? past[past.length - 1] : null;
-          const ay = anchor ? sy(anchor[1]) : sy(model.synPts.length ? model.synPts[model.synPts.length - 1][1] : 0);
-          const fp = [[sx(NOW_YEAR), ay], ...future.map(p => [sx(p[0]), sy(p[1])])]; // jusqu'au dernier jalon, pas au bord
+          const fp = [[jx, jy], ...future.map(p => [sx(p[0]), sy(p[1])])]; // jusqu'au dernier jalon, pas au bord
           ficDash.push({ g, color: gc.color, d: pathFrom(fp) });
         }
         continue;
@@ -409,7 +425,7 @@ export default function OscilloScope({ events, allEvents, win, setWin, hidden, h
     for (const e of evts) {
       if (hidden[e.group]) continue;
       const x = F(e.year); if (x == null || x < win.x0 - m || x > win.x1 + m) continue;
-      const px = sx(x), py = sy(model.yOf(e));
+      const px = sx(x), py = sy(model.yOfEv(e));
       if (F(px) == null || F(py) == null) continue;
       out.push({ e, vx: px, vy: py });
     }
@@ -427,7 +443,7 @@ export default function OscilloScope({ events, allEvents, win, setWin, hidden, h
     for (const e of evts) {
       if (hidden[e.group]) continue;
       const x = F(e.year); if (x == null || x < win.x0 - m || x > win.x1 + m) continue;
-      const px = sx(x), py = sy(model.yOf(e));
+      const px = sx(x), py = sy(model.yOfEv(e));
       if (F(px) == null || F(py) == null) continue;
       if (e.is_kinetic_signal) {
         const g = e.group;
@@ -466,7 +482,7 @@ export default function OscilloScope({ events, allEvents, win, setWin, hidden, h
   const deltaOf = useCallback(ev => {
     const g = model.byGroup[ev.group];
     if (!g) return null;
-    const y = model.yOf(ev);
+    const y = model.yOfEv(ev);
     let prev = null;
     for (const p of g.pts) { if (p[0] < (ev.year || 0)) prev = p; else break; }
     if (!prev || !isFinite(prev[1]) || !isFinite(y)) return null;
@@ -510,7 +526,7 @@ export default function OscilloScope({ events, allEvents, win, setWin, hidden, h
             cartTitleRef.current.style.color = hit.e.groupColor || '#fff';
             cartMetaRef.current.textContent = `${fmtCal(hit.e.year)} · ${hit.e.group}`;
             const d = deltaOf(hit.e);
-            cartValRef.current.textContent = `valeur ${fmtVal(model.yOf(hit.e))}` + (d != null ? ` · Δ ${d >= 0 ? '+' : ''}${d.toFixed(1)}` : '');
+            cartValRef.current.textContent = `valeur ${fmtVal(model.yOfEv(hit.e))}` + (d != null ? ` · Δ ${d >= 0 ? '+' : ''}${d.toFixed(1)}` : '');
             cartValRef.current.style.color = d == null ? '#d1d5db' : (d >= 0 ? '#34d399' : '#ef4444');
             cart.style.borderColor = hit.e.groupColor || '#00f0ff';
           }
@@ -633,7 +649,7 @@ export default function OscilloScope({ events, allEvents, win, setWin, hidden, h
 
   // centrage vertical Y : place le point à ~47% de la hauteur en conservant l'amplitude
   const centerYOn = useCallback(ev => {
-    const y = model.yOf(ev);
+    const y = model.yOfEv(ev);
     const yv = yViewRef.current;
     if (!yv || !isFinite(y)) return;
     const rangeY = yv.max - yv.min;
@@ -644,7 +660,7 @@ export default function OscilloScope({ events, allEvents, win, setWin, hidden, h
   // target lock : verrouille le réticule + cartouche sur le point, avec impulsion lumineuse ~1.2 s
   const lockTarget = useCallback(ev => {
     const m = toOscPx(); if (!m || !ev) return;
-    const px = sx(F(ev.year)), py = sy(model.yOf(ev));
+    const px = sx(F(ev.year)), py = sy(model.yOfEv(ev));
     if (F(px) == null || F(py) == null) return;
     lockRef.current = { vx: px, vy: py, ev };
     if (crossXRef.current) { crossXRef.current.setAttribute('x1', px); crossXRef.current.setAttribute('x2', px); crossXRef.current.style.opacity = 1; }
@@ -658,7 +674,7 @@ export default function OscilloScope({ events, allEvents, win, setWin, hidden, h
       cartTitleRef.current.style.color = ev.groupColor || '#fff';
       cartMetaRef.current.textContent = `${fmtCal(ev.year)} · ${ev.group}`;
       const d = deltaOf(ev);
-      cartValRef.current.textContent = `valeur ${fmtVal(model.yOf(ev))}` + (d != null ? ` · Δ ${d >= 0 ? '+' : ''}${d.toFixed(1)}` : '');
+      cartValRef.current.textContent = `valeur ${fmtVal(model.yOfEv(ev))}` + (d != null ? ` · Δ ${d >= 0 ? '+' : ''}${d.toFixed(1)}` : '');
       cart.style.borderColor = ev.groupColor || '#00f0ff';
     }
     setFlash({ x: px, y: py });
@@ -675,11 +691,11 @@ export default function OscilloScope({ events, allEvents, win, setWin, hidden, h
   useEffect(() => {
     window.__loomOsc.eventPixel = ev => {
       const m = toOscPx(); if (!m || !ev) return null;
-      const px = sx(F(ev.year)), py = sy(model.yOf(ev));
+      const px = sx(F(ev.year)), py = sy(model.yOfEv(ev));
       if (F(px) == null || F(py) == null) return null;
       return { x: m.rect.left + px * m.kx, y: m.rect.top + py * m.ky };
     };
-    window.__loomOsc.yOfEv = ev => model.yOf(ev);
+    window.__loomOsc.yOfEv = ev => model.yOfEv(ev);
     window.__loomOsc.centerYOn = centerYOn;
     window.__loomOsc.lockTarget = lockTarget;
     window.__loomOsc.getLock = () => lockRef.current;

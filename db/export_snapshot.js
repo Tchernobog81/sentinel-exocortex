@@ -132,6 +132,8 @@ function leanPass(events) {
       if (!e.date) e.date = String(e.timestamp).slice(0, 10);
     } else if (typeof e.x_year === 'number' && isFinite(e.x_year)) {
       e.year = e.x_year;
+    } else if (isFinite(e.year)) {
+      e.x_year = Math.round(e.year * 1e4) / 1e4; // v3.1.4 : aucun x_year null (year entier en secours)
     }
     // v3.0.6 : aucun fait ne peut être daté du futur — tout jalon x_year > MAINTENANT
     // est un prospectif, rattaché au brin FICTION / IMAGINAIRE (seul brin autorisé > now).
@@ -147,7 +149,23 @@ function leanPass(events) {
   }
   events = events.filter(e => isFinite(e.year) && e.year >= -2700 && e.year <= 2110);
   events.sort((a, b) => (a.x_year ?? a.year) - (b.x_year ?? b.year)); // tri strict chronologique
-  // courbe Fiction : EMA cumulée (trajectoire lissée, monotone par construction)
+  // v3.1.4 : x_year EXPLICITES pour tous les jalons prospectifs (aucun None), strictement
+  // croissants sur l'horizon 2028 -> 2100 (ex-aequo étalés de +0.002 an).
+  let lastProsX = nowYear;
+  for (const e of events) {
+    const y0 = e.x_year ?? e.year;
+    if (!(y0 > nowYear + 1e-9)) continue;
+    let x = (typeof e.x_year === 'number' && isFinite(e.x_year)) ? e.x_year : (isFinite(e.year) ? e.year : nowYear + 1);
+    if (x <= lastProsX) x = lastProsX + 0.002;
+    e.x_year = Math.round(x * 1e4) / 1e4;
+    e.year = e.x_year;
+    if (!e.date) e.date = `${Math.floor(e.x_year)}-06-01`;
+    lastProsX = e.x_year;
+  }
+  events.sort((a, b) => (a.x_year ?? a.year) - (b.x_year ?? b.year)); // re-tri après normalisation
+  // courbe Fiction : EMA cumulée sur la série UNIFIÉE (historiques + prospectifs, un seul
+  // tenant, triée par x_year) — chaque jalon prospectif s'additionne dans la continuité du
+  // niveau atteint à MAINTENANT : zéro remise à zéro, zéro chute à la frontière.
   const fic = events.filter(e => /imaginaire|fiction/i.test(e.category || ''));
   let ema = null; const A = 0.35;
   for (const e of fic) { ema = ema == null ? e.value : A * e.value + (1 - A) * ema; e.value = Math.round(ema); }

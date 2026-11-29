@@ -1,6 +1,6 @@
 // THE LOOM V2 — Service Worker (offline-first : CACHE FIRST + network fallback, mise à jour en fond)
 // Nom de cache versionné — mis à jour automatiquement par scripts/bump-version.sh
-const CACHE_NAME = 'the-loom-v3.1.3';
+const CACHE_NAME = 'the-loom-v3.1.4';
 const PRECACHE = ['./', './index.html', './manifest.webmanifest', './icon-192.png', './icon-512.png', './loom_data.json', './telemetry.json', './rag.json'];
 
 self.addEventListener('install', (e) => {
