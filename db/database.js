@@ -100,8 +100,35 @@ function open() {
     const n = db.prepare('SELECT COUNT(*) c FROM events_fts').get().c;
     if (!n) db.exec('INSERT INTO events_fts(rowid, label, description) SELECT rowid, title, summary FROM events');
   } catch {}
+  // v3.1.1 : migration one-shot — convertir les embeddings JSON texte existants en BLOB
+  // Float32 compact, puis VACUUM (user_version 3).
+  try {
+    const uv = db.pragma('user_version', { simple: true });
+    if (uv < 3) {
+      const rows = db.prepare('SELECT rowid AS rid, embedding FROM vec_events').all();
+      const upd = db.prepare('UPDATE vec_events SET embedding = ? WHERE rowid = ?');
+      let converted = 0;
+      for (const r of rows) {
+        if (Buffer.isBuffer(r.embedding)) continue;
+        try {
+          const v = JSON.parse(r.embedding);
+          if (Array.isArray(v) && v.length === EMBED_DIM && v.every(isFinite)) { upd.run(vecToBlob(v), r.rid); converted++; }
+        } catch {}
+      }
+      db.pragma('user_version = 3');
+      try { db.exec('VACUUM'); } catch {}
+      console.log(`[db] migration v3.1.1: ${converted}/${rows.length} embeddings -> BLOB Float32 + VACUUM`);
+    }
+  } catch {}
   _db = db;
   return db;
+}
+
+// v3.1.1 : hygiène H24 — checkpoint WAL propre (tronque loom.db-wal sur /Volumes) + optimize.
+function maintenance() {
+  const db = open();
+  try { db.pragma('wal_checkpoint(TRUNCATE)'); } catch {}
+  try { db.pragma('optimize'); } catch {}
 }
 
 // Recherche plein texte FTS5 (hybride avec la recherche vectorielle cosine).
@@ -134,15 +161,21 @@ async function embed(text) {
         if (!r.ok) continue;
         const j = await r.json();
         const vec = endpoint === '/api/embed' ? (j.embeddings || [])[0] : j.embedding;
-        if (Array.isArray(vec) && vec.length === EMBED_DIM) return vec;
-        if (Array.isArray(vec) && vec.length > EMBED_DIM) return vec.slice(0, EMBED_DIM);
+        if (Array.isArray(vec) && vec.length === EMBED_DIM && vec.every(isFinite)) return vec;
+        if (Array.isArray(vec) && vec.length > EMBED_DIM && vec.slice(0, EMBED_DIM).every(isFinite)) return vec.slice(0, EMBED_DIM);
       } catch { /* modèle/endpoint indisponible -> suivant */ }
     }
   }
   return null; // fallback gracieux : pas de vecteur, l'événement est quand même stocké
 }
 
-function vecToJson(vec) { return JSON.stringify(vec); }
+// v3.1.1 : embeddings stockés en BLOB Float32 binaire compact (768 floats = 3072 octets,
+// ~5x plus compact que le JSON texte). sqlite-vec accepte BLOB float32 et JSON en entrée.
+function vecToBlob(vec) {
+  const f = new Float32Array(vec);
+  return Buffer.from(f.buffer, f.byteOffset, f.byteLength);
+}
+const vecToJson = vecToBlob; // compat : tout nouveau stockage passe en BLOB
 
 // ---- Lecture / écriture ----
 function rowToEvent(row) {
@@ -296,11 +329,18 @@ async function upsertEvent(e, { embedIt = true } = {}) {
 }
 
 // Recherche sémantique KNN (cosine). Retourne [{event_id, similarity}] triés par similarité desc.
+// v3.1.1 : ignore tout vecteur nul/corrompu (dimension != 768 ou NaN) et tolère les deux
+// formats de stockage (BLOB Float32, fallback JSON texte).
 function semanticSearch(vec, { limit = 10, sinceDays = null, excludeId = null } = {}) {
-  if (!vec) return [];
+  if (!vec || !Array.isArray(vec) || vec.length !== EMBED_DIM || vec.some(x => !isFinite(x))) return [];
   const db = open();
-  let sql = 'SELECT event_id, distance FROM vec_events WHERE embedding MATCH ? ORDER BY distance LIMIT ?';
-  const rows = db.prepare(sql).all(vecToJson(vec), limit + 5);
+  const sql = 'SELECT event_id, distance FROM vec_events WHERE embedding MATCH ? ORDER BY distance LIMIT ?';
+  let rows;
+  try {
+    rows = db.prepare(sql).all(vecToBlob(vec), limit + 5);
+  } catch {
+    try { rows = db.prepare(sql).all(JSON.stringify(vec), limit + 5); } catch { return []; }
+  }
   const out = [];
   for (const r of rows) {
     if (excludeId && r.event_id === excludeId) continue;
@@ -365,6 +405,6 @@ function upsertEventSync(e) {
 
 module.exports = {
   ROOT, DB_PATH, EMBED_DIM, OLLAMA_URL,
-  open, embed, upsertEvent, upsertEventSync, semanticSearch, searchFTS,
+  open, embed, upsertEvent, upsertEventSync, semanticSearch, searchFTS, maintenance,
   getEvent, findBySourceUrl, allEvents, counts, addSource, rowToEvent, eventToRow,
 };

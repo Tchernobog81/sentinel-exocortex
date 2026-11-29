@@ -70,9 +70,35 @@ WATCHER_PID=$!
 echo "[$(date '+%F %T')] watcher loom.db-wal actif (pid $WATCHER_PID)" >> "$LOG"
 
 cd "$ROOT/sentinel"
-# caffeinate -i : empêche la mise en veille CPU pendant l'inférence Metal (veille écran libre).
-# SENTINEL_ONCE=0 (défaut) : boucle while True infinie, arrêt propre sur SIGTERM/SIGINT.
-# Le heartbeat (cycle_timestamp/last_scan + llm_backend/llm_ms_avg) est posé à CHAQUE cycle.
-SENTINEL_ONCE=0 ANALYSIS_MODE=llm SCAN_INTERVAL="$SCAN_INTERVAL" \
-  BACKEND_URL="${BACKEND_URL:-http://127.0.0.1:8000/api/data}" \
-  exec caffeinate -i "$PY" sentinel.py >> "$LOG" 2>&1
+# v3.1.1 : boucle de supervision du worker — relance automatique après chaque arrêt, avec
+# garde de sobriété mémoire : si la RAM RSS du process dépasse 1.5 Go, arrêt propre (SIGTERM,
+# sentinel gère le signal et sort à 0) puis relance sur un processus vierge. Sous launchd
+# (KeepAlive), c'est launchd qui relance ; en session, c'est cette boucle.
+# caffeinate -i encadre l'inférence locale (veille CPU inhibée, veille écran libre).
+# Rotation de logs/sentinel-daemon.log au-delà de 10 Mo à chaque itération.
+MAX_RSS_KB=1572864   # 1.5 Go
+while true; do
+  if [ -f "$LOG" ] && [ "$(stat -f%z "$LOG" 2>/dev/null || echo 0)" -gt 10485760 ]; then
+    mv -f "$LOG" "$LOG.1"
+    echo "[$(date '+%F %T')] [ROTATE] log > 10 Mo -> sentinel-daemon.log.1" >> "$LOG"
+  fi
+  SENTINEL_ONCE=0 ANALYSIS_MODE=llm SCAN_INTERVAL="$SCAN_INTERVAL" \
+    BACKEND_URL="${BACKEND_URL:-http://127.0.0.1:8000/api/data}" \
+    caffeinate -i "$PY" sentinel.py >> "$LOG" 2>&1 &
+  SPID=$!
+  echo "[$(date '+%F %T')] sentinel.py lancé (pid $SPID)" >> "$LOG"
+  while kill -0 "$SPID" 2>/dev/null; do
+    rss=$(ps -o rss= -p "$SPID" 2>/dev/null | tr -d ' ')
+    if [ -n "$rss" ] && [ "$rss" -gt "$MAX_RSS_KB" ] 2>/dev/null; then
+      echo "[$(date '+%F %T')] [RSS] ${rss} Ko > ${MAX_RSS_KB} Ko (1.5 Go) — arrêt propre SIGTERM, relance sur processus vierge" >> "$LOG"
+      kill -TERM "$SPID" 2>/dev/null
+      sleep 5
+      kill -9 "$SPID" 2>/dev/null || true
+      break
+    fi
+    sleep 15
+  done
+  wait "$SPID" 2>/dev/null; code=$?
+  echo "[$(date '+%F %T')] sentinel.py arrêté (code $code) — relance dans 5 s" >> "$LOG"
+  sleep 5
+done

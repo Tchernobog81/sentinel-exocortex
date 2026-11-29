@@ -258,4 +258,6 @@ function leanPass(events) {
   }
   const clock = events.filter(e => e.doomsday_minutes != null);
   console.log(`horloge exportée: ${clock.length} points (bucket 1/jour, EMA alpha=${EMA_ALPHA}, raw_clock_seconds conservé)`);
+  // v3.1.1 : hygiène H24 à chaque cycle — checkpoint WAL (tronque loom.db-wal) + optimize
+  try { db.maintenance(); console.log('maintenance: wal_checkpoint(TRUNCATE) + optimize OK'); } catch (e) { console.warn('maintenance:', e.message); }
 })().catch(e => { console.error('FATAL', e); process.exit(1); });
