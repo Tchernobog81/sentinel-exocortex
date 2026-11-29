@@ -231,17 +231,49 @@ function leanPass(events) {
     path.join(db.ROOT, 'loom_data.json'),
     path.join(db.ROOT, 'v2', 'web', 'public', 'loom_data.json'),
   ];
+  // v3.1.2 : last_scan / cycle_timestamp estampillés à CHAQUE export, atomiquement
+  // (tmp + rename), dans public/ ET dist/ à côté de loom_data.json — même en mode dégradé.
+  const stampTelemetry = () => {
+    const now = new Date().toISOString();
+    let hb = {};
+    try { hb = JSON.parse(fs.readFileSync(path.join(db.ROOT, 'scan_heartbeat.json'), 'utf8')); } catch {}
+    let tel = {};
+    try { tel = JSON.parse(fs.readFileSync(path.join(db.ROOT, 'telemetry.json'), 'utf8')); } catch {}
+    const lastScan = hb.last_scan || tel.last_scan || now;
+    const cycleTs = hb.cycle_timestamp || lastScan;
+    // on ne fait QUE rafraîchir les stamps de cycle : la télémétrie riche (mem/gpu/cpu/daemons)
+    // du HUD NelaSubstrat est conservée telle quelle — aucune régression visuelle.
+    tel.ts = now;
+    tel.last_scan = lastScan;
+    tel.cycle_timestamp = cycleTs;
+    return {
+      'telemetry.json': JSON.stringify(tel),
+      'scan_heartbeat.json': JSON.stringify({ ...hb, last_scan: lastScan, cycle_timestamp: cycleTs }),
+    };
+  };
+  const stamped = stampTelemetry();
   // Cible souveraine : si le build dist/ existe, le mettre à jour directement à chaque cycle
   // (l'instance Caddy+Funnel voit les données fraîches sans recompiler l'UI). On y copie aussi
   // les fichiers de télémétrie volatils pour que le dashboard statique les lise frais.
   const distDir = path.join(db.ROOT, 'v2', 'web', 'dist');
+  const extraDirs = [path.join(db.ROOT, 'v2', 'web', 'public')];
   if (fs.existsSync(distDir)) {
     targets.push(path.join(distDir, 'loom_data.json'));
-    for (const extra of ['telemetry.json', 'rag.json', 'scan_heartbeat.json']) {
+    extraDirs.push(distDir);
+  }
+  for (const dir of extraDirs) {
+    for (const [name, content] of Object.entries(stamped)) {
+      try {
+        const dst = path.join(dir, name);
+        fs.writeFileSync(dst + '.tmp', content);
+        fs.renameSync(dst + '.tmp', dst); // écriture atomique
+      } catch {}
+    }
+    for (const extra of ['rag.json']) {
       const src = path.join(db.ROOT, extra);
       if (fs.existsSync(src)) {
         try {
-          const dst = path.join(distDir, extra);
+          const dst = path.join(dir, extra);
           fs.copyFileSync(src, dst + '.tmp');
           fs.renameSync(dst + '.tmp', dst);
         } catch {}

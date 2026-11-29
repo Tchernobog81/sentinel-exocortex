@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.tcherno.sentinel-watchdog</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>/Volumes/Didier_Data/didier_share/sentinel-exocortex/scripts/run-sentinel-daemon.sh</string>
+        <string>--watchdog</string>
+    </array>
+    <!-- v3.1.2 : dead-man's switch externe du démon H24. Toutes les 300 s, vérifie
+         .run/heartbeat.ts : si le démon est censé tourner (KeepAlive) mais que le
+         heartbeat a plus de 480 s de retard, SIGKILL du PID figé + log dans
+         logs/sentinel-daemon.log ; launchd relance instantanément un worker propre. -->
+    <key>RunAtLoad</key>
+    <true/>
+    <key>StartInterval</key>
+    <integer>300</integer>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>WATCHDOG_THRESHOLD</key>
+        <string>480</string>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>/Volumes/Didier_Data/didier_share/sentinel-exocortex/logs/sentinel-watchdog.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Volumes/Didier_Data/didier_share/sentinel-exocortex/logs/sentinel-watchdog.log</string>
+    <key>ProcessType</key>
+    <string>Background</string>
+</dict>
+</plist>

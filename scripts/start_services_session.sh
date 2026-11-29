@@ -43,6 +43,15 @@ start sentinel-v1 "$PIDDIR/sentinel-v1.pid" \
 start push-agent "$PIDDIR/push-agent.pid" \
   /bin/bash "$ROOT/scripts/run_push_agent.sh"
 
+# 5) v3.1.2 — Watchdog externe (dead-man's switch) en boucle session : toutes les 300 s,
+#    `run-sentinel-daemon.sh --watchdog` lit .run/heartbeat.ts et envoie SIGKILL au PID figé
+#    si heartbeat stale > 480 s (logué dans logs/sentinel-daemon.log), puis relance un worker
+#    propre. Le plist launchd com.tcherno.sentinel-watchdog.plist couvre le cas où launchd a
+#    accès au volume ; sur volume amovible sans FDA launchd (TCC), c'est cette boucle qui est
+#    effective.
+start sentinel-watchdog "$PIDDIR/sentinel-watchdog.pid" \
+  /bin/bash -c "while true; do '$ROOT/scripts/run-sentinel-daemon.sh' --watchdog; sleep 300; done"
+
 # Funnel Tailscale -> 8443 (idempotent)
 if command -v tailscale >/dev/null 2>&1; then
   tailscale funnel --bg 8443 >/dev/null 2>&1 || true

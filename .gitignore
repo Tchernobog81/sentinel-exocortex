@@ -65,3 +65,8 @@ loom_backups/
 data/
 node_modules/
 package-lock.json
+
+# Watchdog v3.1.2 — fichiers volatils du démon (heartbeat Unix, pid worker/watchdog)
+.run/heartbeat.ts
+.run/sentinel-worker.pid
+.run/sentinel-watchdog.pid

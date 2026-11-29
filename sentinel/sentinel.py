@@ -13,11 +13,13 @@ import hashlib
 import json
 import os
 import re
+import signal
 import sys
 import time
 import datetime
 import random
 import logging
+import threading
 import zlib
 from typing import List, Dict, Any, Optional
 from pathlib import Path
@@ -69,22 +71,241 @@ def _mlx_ok() -> bool:
 LLM_BACKEND = "mlx-metal" if _mlx_ok() else "ollama"
 LLM_LAT_MS = []  # latences d'inférence du cycle (ms), moyenne publiée dans le heartbeat
 
+# =====================================================================
+# v3.1.2 — WATCHDOG INTERNE + ISOLEMENT DES INFÉRENCES + GARDE PRÉ-CYCLE
+#   - beat() : heartbeat .run/heartbeat.ts (timestamp Unix à chaque étape clé),
+#     jamais bloquant (thread daemon) pour ne pas figer le worker sur un disque en veille ;
+#   - _isolated_call() : inférence/vectorisation dans un sous-processus isolé, timeout dur
+#     au niveau OS puis SIGKILL sur le process group (zéro deadlock natif C++/Metal) ;
+#   - pre_cycle_guard() : disque externe + réseau DarkWake + sonde de réveil Metal.
+# =====================================================================
+RUN_DIR = PROJECT_ROOT / ".run"
+HEARTBEAT_FILE = RUN_DIR / "heartbeat.ts"
+INFERENCE_TIMEOUT_S = int(os.environ.get("INFERENCE_TIMEOUT_S", "90"))  # timeout dur par appel d'inférence
+INFERENCE_WORKER = str(Path(__file__).resolve().parent / "inference_isolated.py")
+_BEAT_LOCK = threading.Lock()
+
+
+def beat(stage: str = "") -> None:
+    """Écrit le timestamp Unix courant dans .run/heartbeat.ts (atomique : tmp + rename).
+    JAMAIS bloquant : si le disque externe est en veille, l'écriture part dans un thread
+    daemon et le worker continue — c'est le watchdog externe qui décidera du kill."""
+    ts = str(int(time.time()))
+    if not _BEAT_LOCK.acquire(blocking=False):
+        return  # écriture précédente encore coincée (disque en veille) : on ne s'empile pas
+    def _w():
+        try:
+            RUN_DIR.mkdir(parents=True, exist_ok=True)
+            tmp = RUN_DIR / "heartbeat.tmp"
+            tmp.write_text(ts, encoding="utf-8")
+            os.replace(tmp, HEARTBEAT_FILE)
+        except Exception:
+            pass
+        finally:
+            _BEAT_LOCK.release()
+    threading.Thread(target=_w, daemon=True).start()
+
+
+def _isolated_call(job: Dict[str, Any]) -> Dict[str, Any]:
+    """Exécute un appel d'inférence/vectorisation dans un sous-processus isolé
+    (inference_isolated.py). Timeout dur au niveau OS : kill_timeout secondes, puis
+    SIGKILL sur tout le process group — un blocage natif C++/Metal ne peut plus figer
+    le démon principal."""
+    import subprocess
+    import tempfile
+    kill_timeout = float(job.get("kill_timeout", INFERENCE_TIMEOUT_S))
+    fd, job_path = tempfile.mkstemp(prefix="sentinel-job-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(job, f, ensure_ascii=False)
+        beat("inference_start")
+        proc = subprocess.Popen(
+            [sys.executable, INFERENCE_WORKER, job_path],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
+        try:
+            out, _ = proc.communicate(timeout=kill_timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            try:
+                proc.communicate(timeout=5)
+            except Exception:
+                pass
+            beat("inference_killed")
+            logger.error(f"[ISOLATION] appel d'inférence tué par SIGKILL après {kill_timeout:.0f}s (blocage natif C++/Metal)")
+            raise TimeoutError(f"inférence isolée > {kill_timeout:.0f}s (SIGKILL)")
+        beat("inference_done")
+        try:
+            res = json.loads(out.decode("utf-8", "replace").strip().splitlines()[-1])
+        except Exception:
+            raise RuntimeError("worker d'inférence: sortie illisible")
+        if not res.get("ok"):
+            raise RuntimeError(res.get("error") or "worker d'inférence en échec")
+        return res
+    finally:
+        try:
+            os.unlink(job_path)
+        except OSError:
+            pass
+
+
+# --- Garde pré-cycle post-réveil (v3.1.2) ---
+
+def guard_run_dir(max_wait_s: float = 120.0, step_s: float = 10.0) -> bool:
+    """Disque externe en sortie de veille : attendre que .run soit monté ET inscriptible
+    (boucle avec backoff de 10 s, jusqu'à 120 s) avant d'ouvrir SQLite ou d'appeler le modèle."""
+    deadline = time.time() + max_wait_s
+    while True:
+        try:
+            RUN_DIR.mkdir(parents=True, exist_ok=True)
+            probe = RUN_DIR / ".wtest"
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink()
+            beat("run_dir_ok")
+            return True
+        except Exception as e:
+            if time.time() >= deadline:
+                logger.error(f"[GUARD] .run non inscriptible après {max_wait_s:.0f}s ({e}) — cycle en mode dégradé")
+                return False
+            logger.warning(f"[GUARD] .run non inscriptible ({e}) — disque externe en veille ? retry dans {step_s:.0f}s")
+            time.sleep(step_s)
+
+
+def guard_network(timeout_s: float = 3.0) -> bool:
+    """Test réseau NON BLOQUANT (timeout court 3 s). En DarkWake sans interface réseau active :
+    heartbeat + log [DARKWAKE] + sleep 60 s, au lieu d'échouer en cascade sur les flux RSS."""
+    import requests as _rq
+
+    def _check() -> bool:
+        try:
+            r = _rq.get("https://www.google.com/generate_204", timeout=(timeout_s, timeout_s))
+            return r.status_code == 204
+        except Exception:
+            return False
+
+    ok = _check()
+    if not ok:
+        beat("darkwake")
+        logger.warning("[DARKWAKE] Réseau indisponible, attente réveil")
+        time.sleep(60)  # veille/réveil macOS : on ne fait PAS échouer le cycle en cascade
+        ok = _check()
+    _LAST_NET_CHECK[0] = time.time()
+    _LAST_NET_CHECK[1] = ok
+    return ok
+
+
+def _ensure_ollama_running(max_wait_s: float = 60.0) -> bool:
+    """Redémarre proprement le serveur d'inférence local Ollama s'il ne répond plus
+    (launchd com.ollama.serve, sinon `ollama serve` en arrière-plan)."""
+    import subprocess as _sp
+
+    def _ok() -> bool:
+        try:
+            import requests
+            return requests.get(f"{OLLAMA_URL}/api/tags", timeout=(3, 5)).ok
+        except Exception:
+            return False
+
+    if _ok():
+        return True
+    logger.warning("[GUARD] Ollama ne répond pas — redémarrage du serveur d'inférence local")
+    try:
+        _sp.run(["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/com.ollama.serve"],
+                capture_output=True, timeout=15)
+    except Exception:
+        pass
+    deadline = time.time() + max_wait_s
+    while time.time() < deadline:
+        if _ok():
+            logger.info("[GUARD] Ollama redémarré (launchd kickstart)")
+            return True
+        time.sleep(5)
+    try:
+        with open(os.devnull, "w") as dn:
+            _sp.Popen(["ollama", "serve"], stdout=dn, stderr=dn, start_new_session=True)
+    except Exception:
+        pass
+    deadline = time.time() + max_wait_s
+    while time.time() < deadline:
+        if _ok():
+            logger.info("[GUARD] Ollama redémarré (ollama serve)")
+            return True
+        time.sleep(5)
+    return False
+
+
+def _probe_llm_backend(timeout_s: float = 15.0) -> bool:
+    """Sonde de réveil Metal : requête de santé MINIMALE (max_tokens: 1) au backend actif,
+    timeout strict 15 s. True si le contexte GPU répond après la veille."""
+    try:
+        backend = "mlx" if LLM_BACKEND == "mlx-metal" else "ollama"
+        url = MLX_URL if backend == "mlx" else OLLAMA_URL
+        job = {"kind": "chat", "backend": backend, "url": url, "model": OLLAMA_MODEL,
+               "messages": [{"role": "user", "content": "ping"}], "max_tokens": 1,
+               "read_timeout": timeout_s, "kill_timeout": timeout_s + 5}
+        _isolated_call(job)
+        return True
+    except Exception as e:
+        logger.warning(f"[GUARD] sonde inférence {LLM_BACKEND} KO (>{timeout_s:.0f}s) : {e}")
+        return False
+
+
+def guard_inference_backend(probe_timeout_s: float = 15.0) -> str:
+    """Sonde de réveil du backend d'inférence local (MLX/Metal <-> Ollama), max_tokens=1,
+    timeout strict 15 s. Si le contexte GPU Metal ne répond pas après la veille :
+    redémarrage propre du serveur local, sinon bascule immédiate sur l'autre backend."""
+    global LLM_BACKEND
+    beat("metal_probe_start")
+    for attempt in range(2):
+        if _probe_llm_backend(probe_timeout_s):
+            beat("metal_probe_ok")
+            logger.info(f"[GUARD] sonde de réveil OK (backend={LLM_BACKEND})")
+            return LLM_BACKEND
+        logger.warning(f"[GUARD] backend {LLM_BACKEND} sans réponse après veille — tentative {attempt + 1}/2 (restart/bascule)")
+        _ensure_ollama_running()
+        if LLM_BACKEND == "mlx-metal":
+            LLM_BACKEND = "ollama"      # bascule MLX -> Ollama
+        elif _mlx_ok():
+            LLM_BACKEND = "mlx-metal"    # bascule Ollama -> MLX si disponible
+    if not _probe_llm_backend(probe_timeout_s):
+        beat("metal_probe_ko")
+        logger.error("[GUARD] aucun backend d'inférence local ne répond — mode dégradé heuristique pour ce cycle")
+        return "degraded"
+    beat("metal_probe_ok")
+    logger.info(f"[GUARD] bascule de backend effectuée (backend={LLM_BACKEND})")
+    return LLM_BACKEND
+
+
+def pre_cycle_guard() -> None:
+    """v3.1.2 — garde exécutée au début de CHAQUE cycle, AVANT d'ouvrir SQLite / d'appeler
+    le modèle local : 1) .run monté + inscriptible (backoff 10 s, max 120 s) ;
+    2) réseau non bloquant (3 s ; DarkWake -> heartbeat + sleep 60 s) ;
+    3) sonde de réveil Metal du backend d'inférence (max_tokens=1, timeout strict 15 s)."""
+    beat("cycle_guard_start")
+    guard_run_dir()
+    guard_network()
+    guard_inference_backend()
+
 
 def _llm_json_chat(model: str, messages: List[Dict[str, Any]]):
     """Chat JSON sans outils : MLX (Metal) si dispo, sinon Ollama (format json forcé).
-    Retourne (content, latence_ms)."""
-    import requests
+    v3.1.2 : chaque appel passe par _isolated_call (sous-processus isolé, timeout dur
+    90 s, SIGKILL en cas de dépassement). Retourne (content, latence_ms)."""
     import time as _t
     t0 = _t.time()
     if LLM_BACKEND == "mlx-metal":
         try:
-            payload = {"model": model, "messages": messages, "stream": False,
-                       "response_format": {"type": "json_object"}}
-            r = requests.post(f"{MLX_URL}/chat/completions", json=payload, timeout=(8, 90))
-            r.raise_for_status()
-            ms = int((_t.time() - t0) * 1000)
+            job = {"kind": "chat", "backend": "mlx", "url": MLX_URL, "model": model,
+                   "messages": messages, "json_mode": True, "read_timeout": INFERENCE_TIMEOUT_S}
+            res = _isolated_call(job)
+            ms = res.get("ms") or int((_t.time() - t0) * 1000)
             LLM_LAT_MS.append(ms)
-            return (r.json().get("choices") or [{}])[0].get("message", {}).get("content", ""), ms
+            return (res["json"].get("choices") or [{}])[0].get("message", {}).get("content", ""), ms
         except Exception as e:
             globals()["LLM_BACKEND"] = "ollama"
             logger.warning(f"[LLM] MLX indisponible ({e}) — bascule transparente sur Ollama")
@@ -365,19 +586,18 @@ def load_exclude_keywords() -> list:
 
 
 def _ollama_chat(model: str, messages: List[Dict[str, Any]], with_tools: bool = True, json_mode: bool = False) -> Optional[Dict[str, Any]]:
-    import requests
-    payload = {"model": model, "messages": messages, "stream": False}
-    if with_tools:
-        payload["tools"] = OLLAMA_TOOLS
-    if json_mode:
-        # JSON structuré forcé : élimine les blocs markdown et le texte parasite autour du JSON
-        payload["format"] = "json"
+    # v3.1.2 : l'appel d'inférence est exécuté dans un sous-processus isolé — timeout dur
+    # de 90 s par tentative (SIGKILL du process group en cas de dépassement, donc plus de
+    # deadlock natif C++/Metal possible dans le démon principal) + 1 retry unique.
     last_err = None
-    for attempt in range(2):  # timeout dur 90 s par appel + 1 retry unique
+    for attempt in range(2):
         try:
-            resp = requests.post(f"{OLLAMA_URL}/api/chat", json=payload, timeout=(8, 90))
-            resp.raise_for_status()
-            return resp.json()
+            job = {"kind": "chat", "backend": "ollama", "url": OLLAMA_URL, "model": model,
+                   "messages": messages, "with_tools": with_tools, "json_mode": json_mode,
+                   "tools": OLLAMA_TOOLS if with_tools else None,
+                   "read_timeout": INFERENCE_TIMEOUT_S}
+            res = _isolated_call(job)
+            return res["json"]
         except Exception as e:
             last_err = e
             logger.warning(f"[OLLAMA] {model} tentative {attempt + 1}/2 en échec: {e}")
@@ -803,8 +1023,10 @@ def scan_google_news_rss(max_events: int = 6) -> List[Dict[str, Any]]:
         try:
             content = _fetch_rss_content(url)
             feed = feedparser.parse(content)
+            beat(f"rss:{i}")  # v3.1.2 : heartbeat après chaque source RSS
         except Exception as e:
             logger.warning(f"[SCAN] RSS en échec pour {q!r}: {e}")
+            beat(f"rss:{i}:err")
             continue
         if i < len(RSS_QUERIES) - 1:
             time.sleep(RSS_PACING_S)  # pacing anti-429 entre les requêtes
@@ -1204,7 +1426,7 @@ def stamp_heartbeat(total: int = 0, new: int = 0, merged: int = 0, api_client: "
     2) écrit scan_heartbeat.json à la racine (lu par le serveur V2 et export-static),
     3) fallback si l'API est down : patch local de telemetry.json (last_scan)."""
     now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-    payload = {"last_scan": now, "events_total": total, "new_events": new,
+    payload = {"last_scan": now, "cycle_timestamp": now, "events_total": total, "new_events": new,
                "occurrences_merged": merged, "agent": f"sentinel {VERSION}",
                # v3.1.0 : métadonnées d'inférence — backend actif (mlx-metal / ollama) + latence moyenne ms
                "llm_backend": LLM_BACKEND,
@@ -1384,6 +1606,11 @@ def run_sentinel_cycle(api_client: APIClient = None, storage: LocalStorage = Non
     api_client = api_client or APIClient()
     storage = storage or LocalStorage()
 
+    # v3.1.2 : garde pré-cycle post-réveil (disque externe + réseau DarkWake + sonde Metal),
+    # AVANT d'ouvrir SQLite ou d'appeler le modèle local.
+    pre_cycle_guard()
+    beat("cycle_start")
+
     logger.info("=" * 60)
     logger.info("🚀 DEBUT DU CYCLE SENTINEL %s (LLM local: %s, mode: %s)", VERSION, OLLAMA_MODEL, ANALYSIS_MODE)
     logger.info("=" * 60)
@@ -1490,8 +1717,10 @@ def run_sentinel_cycle(api_client: APIClient = None, storage: LocalStorage = Non
     #    même sans nouvel événement : cycle_timestamp / last_scan reflètent la santé réelle du démon.
     try:
         import subprocess
+        beat("export_start")
         subprocess.run(["node", str(PROJECT_ROOT / "db" / "export_snapshot.js")],
                        cwd=str(PROJECT_ROOT), capture_output=True, timeout=120)
+        beat("export_done")
     except Exception as e:
         logger.warning(f"[CYCLE] export snapshot en échec (ignoré, heartbeat déjà posé) : {e}")
     all_data.sort(key=lambda x: x.get("year", 0))
@@ -1625,6 +1854,16 @@ def continuous_scan(interval: int = None, stop_flag: Optional[Dict[str, bool]] =
         except Exception as e:
             # aucune exception ne doit tuer la boucle H24
             logger.error(f"[CONTINUOUS] Erreur cycle (ignorée, on continue) : {e}")
+            # v3.1.2 : même si le cycle a basculé en mode dégradé, last_scan / cycle_timestamp
+            # et l'export JSON sont posés atomiquement en fin de cycle.
+            try:
+                stamp_heartbeat(total=0, new=0, merged=0, api_client=APIClient())
+                import subprocess as _sp
+                _sp.run(["node", str(PROJECT_ROOT / "db" / "export_snapshot.js")],
+                        cwd=str(PROJECT_ROOT), capture_output=True, timeout=120)
+                beat("export_done_degraded")
+            except Exception as e2:
+                logger.error(f"[CONTINUOUS] finalisation dégradée en échec (ignorée) : {e2}")
 
         for i in range(interval, 0, -1):
             if stop_flag and stop_flag.get("flag"):
