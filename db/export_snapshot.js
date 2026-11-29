@@ -124,9 +124,38 @@ function canonCategory(cat) {
 function leanPass(events) {
   let orphanRemoved = 0, linksSymmetrized = 0;
   const nowYear = tsToYear(new Date().toISOString());
+  // v3.1.5 : mois de sortie réels (fraction d'année) pour les œuvres FICTION connues ;
+  // sinon spread déterministe (hash du titre) dans [0.05, 0.85] — jamais d'empilement vertical.
+  const FICTION_MONTH = {
+    'wargames': 5 / 12, 'gattaca': 9 / 12, 'minority report': 5 / 12, 'terminator': 9 / 12,
+    'neuromancien': 6 / 12, 'neuromancer': 6 / 12, 'ghost in the shell': 5 / 12, 'matrix': 2 / 12,
+    'carbone modifié': 4 / 12, 'altered carbon': 4 / 12, 'pluto': 0.10, 'problème à trois corps': 0.5,
+    'three-body': 0.5, 'avatar': 11 / 12, 'her': 11 / 12, 'ex machina': 3 / 12, 'westworld': 0.5,
+    "don't look up": 11 / 12, '1984': 5 / 12, 'fondation': 0.5, 'meilleur des mondes': 0.5,
+    'brave new world': 0.5, 'r.u.r.': 0.05, 'metropolis': 0.05, '2001': 3 / 12, 'colossus': 8 / 12,
+    'blade runner': 5 / 12, 'snow crash': 0.5, 'samouraï virtuel': 0.5, 'dune': 7 / 12,
+    'machine stops': 0.05, 'i have no mouth': 0.5, 'star wars': 4 / 12, 'frankenstein': 0.05,
+    'guerre des mondes': 0.5, 'planète des singes': 0.5, 'solaris': 0.5,
+  };
+  const ficSpread = (title, year) => {
+    const t = String(title || '').toLowerCase();
+    for (const [k, m] of Object.entries(FICTION_MONTH)) if (t.includes(k)) return m;
+    let h = 0; for (const c of t) h = (h * 31 + c.charCodeAt(0)) >>> 0;
+    return 0.05 + (h % 81) / 100; // 0.05..0.85 déterministe
+  };
+  const isFicCat = c => /imaginaire|fiction/i.test(c || '');
   for (const e of events) {
     const xy = tsToYear(e.timestamp);
-    if (xy != null && isFinite(xy)) {
+    // v3.1.5 : FICTION -> x_year depuis l'ANNÉE CANONIQUE de l'œuvre (year), jamais depuis
+    // ingested_at (2026-11-13) ; spread par mois de sortie si year entier.
+    const fic = isFicCat(e.category) || (isFinite(e.year) && e.year > nowYear + 1e-9);
+    if (fic && isFinite(e.year)) {
+      const frac = Number.isInteger(e.year) ? ficSpread(e.title || e.label, e.year) : (e.year % 1);
+      e.x_year = Math.round((e.year + (frac || 0)) * 1e4) / 1e4;
+      e.year = e.x_year;
+      // v3.1.5 : date affichée = date canonique de l'œuvre, JAMAIS la date d'ingestion (2026-11-13)
+      e.date = `${Math.floor(e.x_year)}-${String(1 + Math.floor(((frac || 0) * 12)) % 12).padStart(2, '0')}-15`;
+    } else if (xy != null && isFinite(xy)) {
       e.x_year = Math.round(xy * 1e4) / 1e4;
       e.year = e.x_year;
       if (!e.date) e.date = String(e.timestamp).slice(0, 10);
