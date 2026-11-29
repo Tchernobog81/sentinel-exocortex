@@ -52,9 +52,27 @@ PY="$ROOT/backend/venv/bin/python"
 echo "[$(date '+%F %T')] === démon sentinel H24 démarré (pid $$, intervalle ${SCAN_INTERVAL}s, mode continu) ===" >> "$LOG"
 echo $$ > "$PIDFILE"
 
+# --- 4. surveillance réactive : dès qu'un commit d'ingestion touche loom.db-wal,
+#     régénère immédiatement dist/loom_data.json (fswatch si dispo, sinon stat toutes les 2 s) ---
+(
+  lastsig=""
+  while true; do
+    sig="$(stat -f '%m %s' "$ROOT/data/loom.db-wal" 2>/dev/null || echo '0 0')"
+    if [ "$sig" != "$lastsig" ] && [ "$sig" != "0 0" ]; then
+      lastsig="$sig"
+      echo "[$(date '+%F %T')] [WATCH] loom.db-wal modifié -> export snapshot" >> "$LOG"
+      (cd "$ROOT" && node db/export_snapshot.js >> "$LOG" 2>&1) || true
+    fi
+    sleep 2
+  done
+) &
+WATCHER_PID=$!
+echo "[$(date '+%F %T')] watcher loom.db-wal actif (pid $WATCHER_PID)" >> "$LOG"
+
 cd "$ROOT/sentinel"
+# caffeinate -i : empêche la mise en veille CPU pendant l'inférence Metal (veille écran libre).
 # SENTINEL_ONCE=0 (défaut) : boucle while True infinie, arrêt propre sur SIGTERM/SIGINT.
-# Le heartbeat (cycle_timestamp/last_scan) est posé à CHAQUE cycle + export loom_data.json atomique.
+# Le heartbeat (cycle_timestamp/last_scan + llm_backend/llm_ms_avg) est posé à CHAQUE cycle.
 SENTINEL_ONCE=0 ANALYSIS_MODE=llm SCAN_INTERVAL="$SCAN_INTERVAL" \
   BACKEND_URL="${BACKEND_URL:-http://127.0.0.1:8000/api/data}" \
-  exec "$PY" sentinel.py >> "$LOG" 2>&1
+  exec caffeinate -i "$PY" sentinel.py >> "$LOG" 2>&1

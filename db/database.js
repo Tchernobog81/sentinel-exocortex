@@ -76,8 +76,42 @@ function open() {
       +event_id TEXT
     );
   `);
+  // v3.1.0 : FTS5 plein texte sur les événements (recherche hybride FTS + vecteur sqlite-vec).
+  // Table autonome (content='') : `events` a title/summary, pas label/description.
+  try {
+    const row = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='events_fts'").get();
+    if (row && /content\s*=/.test(row.sql)) db.exec('DROP TABLE events_fts'); // ancienne version content= -> migration
+  } catch {}
+  db.exec(`
+    CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(label, description, tokenize='unicode61');
+    CREATE TRIGGER IF NOT EXISTS events_fts_ai AFTER INSERT ON events BEGIN
+      INSERT INTO events_fts(rowid, label, description) VALUES (new.rowid, new.title, new.summary);
+    END;
+    CREATE TRIGGER IF NOT EXISTS events_fts_ad AFTER DELETE ON events BEGIN
+      INSERT INTO events_fts(events_fts, rowid, label, description) VALUES('delete', old.rowid, old.title, old.summary);
+    END;
+    CREATE TRIGGER IF NOT EXISTS events_fts_au AFTER UPDATE ON events BEGIN
+      INSERT INTO events_fts(events_fts, rowid, label, description) VALUES('delete', old.rowid, old.title, old.summary);
+      INSERT INTO events_fts(rowid, label, description) VALUES (new.rowid, new.title, new.summary);
+    END;
+  `);
+  // index FTS vide au premier lancement -> rebuild une seule fois
+  try {
+    const n = db.prepare('SELECT COUNT(*) c FROM events_fts').get().c;
+    if (!n) db.exec('INSERT INTO events_fts(rowid, label, description) SELECT rowid, title, summary FROM events');
+  } catch {}
   _db = db;
   return db;
+}
+
+// Recherche plein texte FTS5 (hybride avec la recherche vectorielle cosine).
+function searchFTS(q, limit = 20) {
+  const db = open();
+  try {
+    return db.prepare(
+      'SELECT e.* FROM events_fts f JOIN events e ON e.rowid = f.rowid WHERE events_fts MATCH ? ORDER BY rank LIMIT ?'
+    ).all(String(q || '').slice(0, 200), limit).map(rowToEvent);
+  } catch { return []; }
 }
 
 // ---- Embeddings locaux via Ollama (fallback gracieux : null si Ollama coupé / modèle absent) ----
@@ -331,6 +365,6 @@ function upsertEventSync(e) {
 
 module.exports = {
   ROOT, DB_PATH, EMBED_DIM, OLLAMA_URL,
-  open, embed, upsertEvent, upsertEventSync, semanticSearch,
+  open, embed, upsertEvent, upsertEventSync, semanticSearch, searchFTS,
   getEvent, findBySourceUrl, allEvents, counts, addSource, rowToEvent, eventToRow,
 };

@@ -52,6 +52,46 @@ VERSION = "v188"
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
 OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "llama3.1:8b")
 OLLAMA_FALLBACK_MODELS = [m for m in os.environ.get("OLLAMA_FALLBACK_MODELS", "qwen3:8b").split(",") if m]
+# v3.1.0 : moteur d'inférence natif Apple Silicon — MLX (mlx_lm.server, mémoire unifiée Metal)
+# prioritaire, repli transparent sur Ollama si MLX n'est pas actif.
+MLX_URL = os.environ.get("MLX_URL", "http://127.0.0.1:8080/v1")
+
+
+def _mlx_ok() -> bool:
+    try:
+        import requests
+        r = requests.get(f"{MLX_URL}/models", timeout=(3, 5))
+        return bool(r.ok)
+    except Exception:
+        return False
+
+
+LLM_BACKEND = "mlx-metal" if _mlx_ok() else "ollama"
+LLM_LAT_MS = []  # latences d'inférence du cycle (ms), moyenne publiée dans le heartbeat
+
+
+def _llm_json_chat(model: str, messages: List[Dict[str, Any]]):
+    """Chat JSON sans outils : MLX (Metal) si dispo, sinon Ollama (format json forcé).
+    Retourne (content, latence_ms)."""
+    import requests
+    import time as _t
+    t0 = _t.time()
+    if LLM_BACKEND == "mlx-metal":
+        try:
+            payload = {"model": model, "messages": messages, "stream": False,
+                       "response_format": {"type": "json_object"}}
+            r = requests.post(f"{MLX_URL}/chat/completions", json=payload, timeout=(8, 90))
+            r.raise_for_status()
+            ms = int((_t.time() - t0) * 1000)
+            LLM_LAT_MS.append(ms)
+            return (r.json().get("choices") or [{}])[0].get("message", {}).get("content", ""), ms
+        except Exception as e:
+            globals()["LLM_BACKEND"] = "ollama"
+            logger.warning(f"[LLM] MLX indisponible ({e}) — bascule transparente sur Ollama")
+    resp = _ollama_chat(model, messages, with_tools=False, json_mode=True)
+    ms = int((_t.time() - t0) * 1000)
+    LLM_LAT_MS.append(ms)
+    return (resp.get("message", {}) or {}).get("content", ""), ms
 ANALYSIS_MODE = os.environ.get("ANALYSIS_MODE", "llm")  # "llm" ou "simulate"
 MAX_TOOL_ITERATIONS = int(os.environ.get("MAX_TOOL_ITERATIONS", "4"))
 
@@ -419,11 +459,32 @@ NORMAL_CAT_TO_EMOJI = {
 }
 
 
+# v3.1.0 : canonisation des brins — toutes les variantes émises par le LLM local sont
+# mappées sur les brins canoniques de The Loom (fin des pastilles parasites à 3 événements).
+CAT_SYNONYMS = {
+    "ia & cognition": "IA & Cognition", "ai safety & research": "IA & Cognition",
+    "ai safety": "IA & Cognition", "cognition": "IA & Cognition", "recherche ia": "IA & Cognition",
+    "infrastructures techniques": "Entropie & Cyber", "panne de service": "Entropie & Cyber",
+    "outage": "Entropie & Cyber", "indisponibilité": "Entropie & Cyber",
+    "email services (productivity tools)": "Entropie & Cyber", "email services": "Entropie & Cyber",
+    "economie": "Politique", "economy": "Politique", "finance": "Politique",
+    "industrie": "Industrie & Robots", "robotique": "Industrie & Robots",
+    "santé": "Vivant & Santé", "sante": "Vivant & Santé", "médecine": "Vivant & Santé",
+    "noosphère": "Noosphère & Réseaux", "noosphere": "Noosphère & Réseaux", "réseaux": "Noosphère & Réseaux",
+    "climat": "Climat & Biodiversité", "biodiversité": "Climat & Biodiversité",
+    "espace": "Espace", "fiction": "🔮 IMAGINAIRE", "imaginaire": "🔮 IMAGINAIRE",
+}
+
+
 def normalize_category(cat: Any) -> str:
     if not isinstance(cat, str) or not cat:
         return "🔴 RÉSEAU"
     if cat in NORMAL_CAT_TO_EMOJI:
         return NORMAL_CAT_TO_EMOJI[cat]
+    # synonyme parasite -> catégorie canonique (puis emoji)
+    syn = CAT_SYNONYMS.get(cat.strip().lower())
+    if syn:
+        return NORMAL_CAT_TO_EMOJI.get(syn, syn if any(ord(ch) > 0x2190 for ch in syn[:4]) else "🔴 RÉSEAU")
     # déjà une catégorie emoji (ou inconnue) : on garde tel quel si préfixe emoji, sinon défaut
     return cat if any(ord(ch) > 0x2190 for ch in cat[:4]) else "🔴 RÉSEAU"
 
@@ -866,41 +927,29 @@ def scan_cycle_delta(max_events: int = 6) -> List[Dict[str, Any]]:
     system = (custom or SYSTEM_PROMPT) + "\n\nRéponds UNIQUEMENT avec l'objet JSON delta (new_events), sans texte ni balise autour."
     messages = [{"role": "system", "content": system}, {"role": "user", "content": user_msg}]
     models = [OLLAMA_MODEL] + [m for m in OLLAMA_FALLBACK_MODELS if m != OLLAMA_MODEL]
+    # v3.1.0 : delta en UN seul appel JSON — MLX (Metal) si actif, sinon Ollama format:json.
+    # Latence mesurée et publiée dans le heartbeat (llm_backend / llm_ms_avg).
     for model in models:
         try:
-            for it in range(MAX_TOOL_ITERATIONS):
-                last = it == MAX_TOOL_ITERATIONS - 1
-                resp = _ollama_chat(model, messages, with_tools=not last, json_mode=last)
-                msg = resp.get("message", {})
-                tool_calls = msg.get("tool_calls") or []
-                if tool_calls and not last:
-                    messages.append({"role": "assistant", "content": msg.get("content") or "", "tool_calls": tool_calls})
-                    for call in tool_calls:
-                        result = _execute_tool_call(call)
-                        tm = {"role": "tool", "name": call.get("function", {}).get("name"), "content": result}
-                        if call.get("id"):
-                            tm["tool_call_id"] = call["id"]
-                        messages.append(tm)
-                    continue
-                content = msg.get("content", "")
-                m = re.search(r"\{.*\}", content, re.S)
-                if not m:
-                    return []
-                try:
-                    data = json.loads(m.group(0))
-                except json.JSONDecodeError:
-                    return []
-                new_events = data.get("new_events") or []
-                out = []
-                for item in new_events[:max_events]:
-                    ev = delta_item_to_event(item)
-                    if ev:
-                        out.append(ev)
-                logger.info(f"[LLM Δ] {len(out)} nouveaux événements proposés par {model}")
-                return out
-            logger.warning(f"[LLM Δ] {model}: nombre max d'itérations d'outils atteint, abandon")
+            content, ms = _llm_json_chat(model, messages)
+            logger.info(f"[LLM Δ] backend={LLM_BACKEND} modèle={model} latence={ms} ms")
+            mm = re.search(r"\{.*\}", content, re.S)
+            if not mm:
+                continue
+            try:
+                data = json.loads(mm.group(0))
+            except json.JSONDecodeError:
+                continue
+            new_events = data.get("new_events") or []
+            out = []
+            for item in new_events[:max_events]:
+                ev = delta_item_to_event(item)
+                if ev:
+                    out.append(ev)
+            logger.info(f"[LLM Δ] {len(out)} nouveaux événements proposés par {model} ({LLM_BACKEND})")
+            return out
         except Exception as e:
-            logger.warning(f"[LLM Δ] {model} indisponible/erreur: {e}")
+            logger.warning(f"[LLM Δ] {model} indisponible/erreur ({LLM_BACKEND}): {e}")
     return []
 
 
@@ -1156,7 +1205,10 @@ def stamp_heartbeat(total: int = 0, new: int = 0, merged: int = 0, api_client: "
     3) fallback si l'API est down : patch local de telemetry.json (last_scan)."""
     now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
     payload = {"last_scan": now, "events_total": total, "new_events": new,
-               "occurrences_merged": merged, "agent": f"sentinel {VERSION}"}
+               "occurrences_merged": merged, "agent": f"sentinel {VERSION}",
+               # v3.1.0 : métadonnées d'inférence — backend actif (mlx-metal / ollama) + latence moyenne ms
+               "llm_backend": LLM_BACKEND,
+               "llm_ms_avg": round(sum(LLM_LAT_MS) / len(LLM_LAT_MS), 1) if LLM_LAT_MS else None}
     api_ok = api_client.heartbeat(payload) if api_client is not None else False
     try:
         hb = PROJECT_ROOT / "scan_heartbeat.json"

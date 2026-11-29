@@ -109,6 +109,25 @@ export function mapEnvelope(events) {
   };
 }
 
+// v3.1.0 : chargement via Web Worker dédié (fetch + parse + mapEnvelope + index hors thread UI).
+// Essaie les URLs en ordre (souverain local d'abord), renvoie le premier OK.
+export function loadEnvelopeViaWorker(urls) {
+  return new Promise((resolve, reject) => {
+    let w;
+    try {
+      w = new Worker(new URL('./loom.worker.js', import.meta.url), { type: 'module' });
+    } catch (err) { reject(err); return; }
+    const to = setTimeout(() => { try { w.terminate(); } catch {} reject(new Error('worker-timeout')); }, 20000);
+    w.onmessage = ev => {
+      clearTimeout(to);
+      try { w.terminate(); } catch {}
+      if (ev.data && ev.data.ok) resolve(ev.data); else reject(new Error('worker-fail'));
+    };
+    w.onerror = () => { clearTimeout(to); try { w.terminate(); } catch {} reject(new Error('worker-error')); };
+    w.postMessage({ urls });
+  });
+}
+
 export function useSSE(url, onMessage, pollMs = 5000) {
   const [data, setData] = useState(null);
   const [connected, setConnected] = useState(false);
@@ -153,6 +172,22 @@ export function useSSE(url, onMessage, pollMs = 5000) {
             // Pages (github.io) : CDN raw d'abord, fichiers servis en secours.
             // Air-Gap pur en souverain : AUCUNE requête externe, fichier local uniquement.
             const order = SOVEREIGN_HOST ? [BASE] : [RAW_BASE, BASE];
+            // v3.1.0 : premier chargement complet via Web Worker (0 ms de blocage UI),
+            // le polling HEAD ne démarre qu'après ce premier rendu.
+            if (!isTelemetry && !headKeyRef.current && typeof Worker !== 'undefined') {
+              try {
+                const wres = await loadEnvelopeViaWorker(order.map(b => b + staticFile + cb));
+                if (wres && wres.envelope) {
+                  if (wres.key) headKeyRef.current = wres.key;
+                  window.__loomIndex = wres.index || null; // index de recherche construit dans le worker
+                  dataRef.current = wres.envelope;
+                  setData(wres.envelope);
+                  setConnected(true);
+                  onMessageRef.current?.(wres.envelope);
+                  return;
+                }
+              } catch { /* fallback inline ci-dessous */ }
+            }
             for (const b of order) {
               const url = b + staticFile + cb;
               // Polling intelligent : HEAD seulement APRÈS le premier chargement complet

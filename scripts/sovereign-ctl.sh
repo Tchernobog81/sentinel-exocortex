@@ -113,22 +113,26 @@ daemon_running() {
 daemon_start() {
   mkdir -p "$LAUNCH_AGENTS" "$ROOT/.run" "$ROOT/logs"
   cp "$DAEMON_PLIST_SRC" "$DAEMON_PLIST_DST"
-  # Sur volume amovible, launchd (domaine user) peut être bloqué par TCC (EPERM) : on tente
-  # quand même, puis on vérifie qu'un process tourne réellement ; sinon fallback session directe.
+  # v3.1.0 : vrai enregistrement launchd — bootstrap gui/<uid> + kickstart -k (KeepAlive).
   launchctl bootout "gui/$(id -u)/$DAEMON_LABEL" 2>/dev/null || true
-  launchctl bootstrap "gui/$(id -u)" "$DAEMON_PLIST_DST" 2>/dev/null || true
-  sleep 3
+  if launchctl bootstrap "gui/$(id -u)" "$DAEMON_PLIST_DST" 2>/dev/null; then
+    launchctl kickstart -k "gui/$(id -u)/$DAEMON_LABEL" 2>/dev/null || true
+    say "launchd: $DAEMON_LABEL bootstrapé + kickstart (RunAtLoad+KeepAlive)"
+  else
+    say "launchd bootstrap refusé (TCC sur volume externe ?) — fallback session directe"
+  fi
+  sleep 4
+  # si launchd n'a pas pu lancer (TCC / volume amovible), fallback session avec caffeinate
   if ! daemon_running; then
-    say "launchd indisponible sur ce volume (TCC) — lancement direct en session (pidfile $DAEMON_PIDFILE)"
     launchctl bootout "gui/$(id -u)/$DAEMON_LABEL" 2>/dev/null || true
-    rm -f "$DAEMON_PLIST_DST"
     nohup bash "$ROOT/scripts/run-sentinel-daemon.sh" >>"$DAEMON_LOG" 2>&1 < /dev/null &
     disown 2>/dev/null || true
     echo $! > "$DAEMON_PIDFILE"
     sleep 3
   fi
   if daemon_running; then
-    say "démon sentinel H24: ACTIF pid=$(daemon_pid) (log: $DAEMON_LOG)"
+    local lp; lp="$(launchctl list 2>/dev/null | awk -v l="$DAEMON_LABEL" '$3==l{print $1}' | head -1)"
+    say "démon sentinel H24: ACTIF pid=$(daemon_pid) launchd_pid=${lp:-n/a} (log: $DAEMON_LOG)"
   else
     say "ERREUR: démon non démarré — voir $DAEMON_LOG"; exit 1
   fi

@@ -90,6 +90,37 @@ function tsToYear(ts) {
   return y + (t.getTime() - Date.UTC(y, 0, 1)) / (Date.UTC(y + 1, 0, 1) - Date.UTC(y, 0, 1));
 }
 
+// v3.1.0 : canonisation des brins — toute variante émise par le LLM local est mappée sur
+// les 11 brins canoniques de The Loom (fin des doublons dans la légende).
+const CAT_SYNONYMS = [
+  [/cyber|hack|attaque|malware|ransomware|sécurité|securite|virus/i, '☢️ ENTROPIE'],
+  [/cognition|ai safety|ai\b|intelligence artificielle|llm|agi/i, '🔵 COGNITION'],
+  [/infrastructure|panne|outage|indisponib|email|cloud|datacenter|service/i, '☢️ ENTROPIE'],
+  [/économie|economie|economy|finance|bourse|marché|marche/i, '🏛️ POLITIQUE'],
+  [/industrie|robot/i, '🤖 ROBOTIQUE'],
+  [/santé|sante|médecine|medecine|biotech|vivant|génétique|genetique/i, '🟢 BIOTECH'],
+  [/noosph|réseau|reseau|network|internet|web social/i, '✨ NOOSPHÈRE'],
+  [/climat|biodivers|environnement|réchauffement|rechauffement/i, '🌡️ CLIMAT'],
+  [/espace|spatial|lune|mars|fusée|fusee|satellite|spatial/i, '🟣 ESPACE'],
+  [/politique|géopolitique|geopolitique|gouvern|état|etat|loi|régulation|regulation|traité|traite/i, '🏛️ POLITIQUE'],
+  [/fiction|imaginaire|prospect/i, '🔮 IMAGINAIRE'],
+  [/horloge|apocalypse|doomsday/i, '⏰ HORLOGE'],
+  [/singular/i, '⚪ SINGULARITÉ'],
+  [/hardware|puce|semiconduct|gpu|compute|transistor|quantum|quantique/i, '🟡 HARDWARE'],
+];
+// variantes emoji historiques -> brin canonique unique (fin des doublons de légende)
+const EMOJI_CANON = {
+  '☠️ RISQUES CYBER': '☢️ ENTROPIE',
+  '💊 MÉDECINE': '🟢 BIOTECH',
+};
+function canonCategory(cat) {
+  if (!cat || typeof cat !== 'string') return cat;
+  if (EMOJI_CANON[cat]) return EMOJI_CANON[cat];
+  if (/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{2B00}-\u{2BFF}]/u.test(cat)) return cat; // déjà un brin emoji canonique
+  for (const [re, canon] of CAT_SYNONYMS) if (re.test(cat)) return canon;
+  return cat;
+}
+
 function leanPass(events) {
   let orphanRemoved = 0, linksSymmetrized = 0;
   const nowYear = tsToYear(new Date().toISOString());
@@ -107,6 +138,8 @@ function leanPass(events) {
     if (isFinite(e.year) && e.year > nowYear + 1e-9 && !/imaginaire|fiction/i.test(e.category || '')) {
       e.category = '🔮 IMAGINAIRE';
     }
+    // v3.1.0 : canonisation du brin (variantes LLM -> 11 brins canoniques)
+    e.category = canonCategory(e.category);
     if (!isFinite(+e.value) || e.value == null) e.value = 1000;
     e.value = Math.min(60000, Math.max(0, Number(e.value) || 0));
     if (e.impact_score != null && isFinite(+e.impact_score)) e.impact_score = Math.min(1, Math.max(0, +e.impact_score));
