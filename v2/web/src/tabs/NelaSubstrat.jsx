@@ -1,18 +1,20 @@
 import { useEffect, useRef } from 'react';
 import * as echarts from 'echarts';
-import { Cpu, MemoryStick, Thermometer, Gauge, Wifi, WifiOff, Server } from 'lucide-react';
+import { Cpu, MemoryStick, Gauge, Wifi, WifiOff, Server, Zap } from 'lucide-react';
 
-// Onglet 2 — NELA SUBSTRAT : santé du nœud local (jauges RAM/VRAM/temp, joules/action, air-gap, démons)
+// Onglet 2 — NELA SUBSTRAT : santé du nœud local (jauges RAM/VRAM, joules/action, air-gap, démon d'inférence).
+// v3.1.3 : plus de pastille "Température CPU" (Apple Silicon macOS n'expose pas le capteur SMC
+// sans privilèges root) ; la pastille démon n'affiche QUE le modèle actuellement actif.
 export default function NelaSubstrat({ tel }) {
-  const ramRef = useRef(null), vramRef = useRef(null), tempRef = useRef(null);
-  const refs = { ram: ramRef, vram: vramRef, temp: tempRef };
+  const ramRef = useRef(null), vramRef = useRef(null);
+  const refs = { ram: ramRef, vram: vramRef };
   const charts = useRef({});
 
   useEffect(() => {
     for (const [k, ref] of Object.entries(refs)) {
       if (ref.current && !charts.current[k]) {
         charts.current[k] = echarts.init(ref.current, null, { renderer: 'canvas' });
-        charts.current[k].setOption(gaugeOption(k === 'temp' ? 'TEMP CPU' : k === 'vram' ? 'VRAM GPU' : 'RAM', 0, 100, k === 'temp' ? '°C' : '%'));
+        charts.current[k].setOption(gaugeOption(k === 'vram' ? 'VRAM GPU (UMA)' : 'RAM', 0, 100, '%'));
       }
     }
     window.__gauges = charts.current;
@@ -23,7 +25,7 @@ export default function NelaSubstrat({ tel }) {
     if (!tel) return;
     const set = (k, val, max, unit, display) => {
       const c = charts.current[k]; if (!c) return;
-      c.setOption(gaugeOption(k === 'temp' ? 'TEMP CPU' : k === 'vram' ? 'VRAM GPU' : 'RAM', val, max, unit, display));
+      c.setOption(gaugeOption(k === 'vram' ? 'VRAM GPU (UMA)' : 'RAM', val, max, unit, display));
     };
     set('ram', tel.mem?.pct ?? 0, 100, '%');
     // VRAM : GPU dédié -> % ; Apple Silicon (UMA) -> Go utilisés / total
@@ -35,16 +37,15 @@ export default function NelaSubstrat({ tel }) {
         set('vram', Math.round(((tel.gpu.vramUsed || 0) / tel.gpu.vram) * 100), 100, '%');
       }
     } else set('vram', 0, 100, '%', 'n/a (pas de GPU détecté)');
-    // TEMP : pas de capteur SMC (VM) -> n/a au lieu de 0°C
-    if (tel.cpu?.temp == null) set('temp', 0, 100, '', 'n/a (VM sans capteur SMC)');
-    else set('temp', tel.cpu.temp, 100, '°C');
   }, [tel]);
 
   const d = tel?.daemons || {};
+  const activeModel = tel?.active_model || '—';
+  const activeEngine = tel?.active_engine || '—';
   return (
     <div className="h-full grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 lg:grid-rows-2 gap-2 sm:gap-3 min-h-0 overflow-y-auto">
-      {/* jauges */}
-      {['ram', 'vram', 'temp'].map(k => (
+      {/* jauges RAM / VRAM (plus de TEMP CPU : pas de capteur SMC sans privilèges root sur Apple Silicon) */}
+      {['ram', 'vram'].map(k => (
         <div key={k} className="panel p-3 flex flex-col">
           <div ref={refs[k]} className="flex-1 min-h-[120px]" />
         </div>
@@ -56,7 +57,7 @@ export default function NelaSubstrat({ tel }) {
         <div className={`text-3xl font-black ${tel?.joules_per_action_score === 'Critique' ? 'red-text' : tel?.joules_per_action_score === 'Élevé' ? 'amber-text' : 'text-neon-green'}`}>
           {tel?.joules_per_action ?? '—'} <span className="text-xs">J/action</span>
         </div>
-        <div className="text-[10px] text-zinc-500 mt-1">score: {tel?.joules_per_action_score ?? '—'} · moteur: <b>{tel?.active_engine ?? '—'}</b></div>
+        <div className="text-[10px] text-zinc-500 mt-1">score: {tel?.joules_per_action_score ?? '—'} · moteur: <b>{activeEngine}</b></div>
         <div className="text-[10px] text-zinc-600 mt-1">heuristique: charge CPU × taille modèles chargés</div>
       </div>
 
@@ -75,15 +76,21 @@ export default function NelaSubstrat({ tel }) {
         )}
       </div>
 
-      {/* démons d'inférence */}
+      {/* démon d'inférence : UNIQUEMENT le modèle actuellement actif (dernier cycle) */}
       <div className="panel p-3">
-        <div className="flex items-center gap-2 text-[10px] tracking-widest text-neon-cyan mb-2"><Server size={12} /> DÉMONS D'INFÉRENCE</div>
+        <div className="flex items-center gap-2 text-[10px] tracking-widest text-neon-cyan mb-2"><Server size={12} /> DÉMON D'INFÉRENCE</div>
         <div className="text-xs space-y-1">
           <div>Ollama <b className={d.ollama?.up ? 'text-neon-green' : 'red-text'}>{d.ollama?.up ? 'UP' : 'DOWN'}</b> <span className="text-zinc-600">{d.ollama?.url}</span></div>
-          {(d.ollama?.models || []).map(m => <div key={m.name} className="text-[10px] text-zinc-400 pl-3">▸ {m.name} <span className="text-zinc-600">{(m.size / 1e9).toFixed(1)} Go</span></div>)}
-          <div>Exo cluster <b className={d.exo?.up ? 'text-neon-green' : 'text-zinc-500'}>{d.exo?.up ? 'UP' : 'DOWN'}</b> <span className="text-zinc-600">{d.exo?.url}</span></div>
+          <div className="mt-1 flex items-center gap-1.5">
+            <Zap size={12} className="text-amber-400 shrink-0" />
+            <span className="text-zinc-400">Modèle actif :</span>
+            <b className="text-neon-cyan">{activeEngine} · {activeModel}</b>
+          </div>
+          {tel?.llm_ms_avg != null && (
+            <div className="text-[10px] text-zinc-500 pl-4">latence moyenne : {(Math.round(tel.llm_ms_avg / 100) / 10).toFixed(1)} s / inférence</div>
+          )}
         </div>
-        <div className="text-[10px] text-zinc-600 mt-2 flex items-center gap-1"><Cpu size={10} /> CPU {tel?.cpu?.load ?? '—'}% · {tel?.cpu?.cores ?? '—'} cœurs · <MemoryStick size={10} inline /> RAM {tel?.mem?.pct ?? '—'}% · <Thermometer size={10} inline /> {tel?.cpu?.temp ?? '—'}°C</div>
+        <div className="text-[10px] text-zinc-600 mt-2 flex items-center gap-1"><Cpu size={10} /> CPU {tel?.cpu?.load ?? '—'}% · {tel?.cpu?.cores ?? '—'} cœurs · <MemoryStick size={10} inline /> RAM {tel?.mem?.pct ?? '—'}%</div>
       </div>
     </div>
   );

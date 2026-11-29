@@ -81,7 +81,7 @@ LLM_LAT_MS = []  # latences d'inférence du cycle (ms), moyenne publiée dans le
 # =====================================================================
 RUN_DIR = PROJECT_ROOT / ".run"
 HEARTBEAT_FILE = RUN_DIR / "heartbeat.ts"
-INFERENCE_TIMEOUT_S = int(os.environ.get("INFERENCE_TIMEOUT_S", "90"))  # timeout dur par appel d'inférence
+INFERENCE_TIMEOUT_S = int(os.environ.get("INFERENCE_TIMEOUT_S", "150"))  # v3.1.3 : timeout dur 150 s par appel d'inférence (Ollama peut approcher 88 s sur articles longs) ; le Watchdog global reste à 480 s
 INFERENCE_WORKER = str(Path(__file__).resolve().parent / "inference_isolated.py")
 _BEAT_LOCK = threading.Lock()
 
@@ -586,8 +586,8 @@ def load_exclude_keywords() -> list:
 
 
 def _ollama_chat(model: str, messages: List[Dict[str, Any]], with_tools: bool = True, json_mode: bool = False) -> Optional[Dict[str, Any]]:
-    # v3.1.2 : l'appel d'inférence est exécuté dans un sous-processus isolé — timeout dur
-    # de 90 s par tentative (SIGKILL du process group en cas de dépassement, donc plus de
+    # v3.1.2/v3.1.3 : l'appel d'inférence est exécuté dans un sous-processus isolé — timeout dur
+    # de 150 s par tentative (SIGKILL du process group en cas de dépassement, donc plus de
     # deadlock natif C++/Metal possible dans le démon principal) + 1 retry unique.
     last_err = None
     for attempt in range(2):
@@ -1428,8 +1428,9 @@ def stamp_heartbeat(total: int = 0, new: int = 0, merged: int = 0, api_client: "
     now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
     payload = {"last_scan": now, "cycle_timestamp": now, "events_total": total, "new_events": new,
                "occurrences_merged": merged, "agent": f"sentinel {VERSION}",
-               # v3.1.0 : métadonnées d'inférence — backend actif (mlx-metal / ollama) + latence moyenne ms
+               # v3.1.0/v3.1.3 : métadonnées d'inférence — backend + MODÈLE actifs + latence moyenne ms
                "llm_backend": LLM_BACKEND,
+               "llm_model": OLLAMA_MODEL,
                "llm_ms_avg": round(sum(LLM_LAT_MS) / len(LLM_LAT_MS), 1) if LLM_LAT_MS else None}
     api_ok = api_client.heartbeat(payload) if api_client is not None else False
     try:

@@ -25,7 +25,7 @@ def run_job(job: dict) -> dict:
     model = job.get("model", "")
     kind = job.get("kind", "chat")
     connect = float(job.get("connect_timeout", 8))
-    read = float(job.get("read_timeout", 90))
+    read = float(job.get("read_timeout", 150))  # v3.1.3 : 150 s (Ollama peut approcher 88 s sur articles longs)
     timeout = (connect, read)
     t0 = time.time()
 
@@ -41,20 +41,19 @@ def run_job(job: dict) -> dict:
     # chat completion
     messages = job.get("messages") or []
     if backend == "mlx":
-        payload = {"model": model, "messages": messages, "stream": False}
-        if job.get("max_tokens"):
-            payload["max_tokens"] = int(job["max_tokens"])
+        payload = {"model": model, "messages": messages, "stream": False,
+                   "max_tokens": int(job.get("max_tokens") or 768), "temperature": 0.1}
         if job.get("json_mode"):
             payload["response_format"] = {"type": "json_object"}
         r = requests.post(f"{url}/chat/completions", json=payload, timeout=timeout)
     else:
-        payload = {"model": model, "messages": messages, "stream": False}
+        payload = {"model": model, "messages": messages, "stream": False,
+                   "keep_alive": "30m",  # v3.1.3 : modèle maintenu en mémoire unifiée Metal
+                   "options": {"temperature": 0.1, "num_predict": int(job.get("max_tokens") or 768)}}  # JSON concis, sobre
         if job.get("with_tools") and job.get("tools"):
             payload["tools"] = job["tools"]
         if job.get("json_mode"):
             payload["format"] = "json"
-        if job.get("max_tokens"):
-            payload["options"] = {"num_predict": int(job["max_tokens"])}
         r = requests.post(f"{url}/api/chat", json=payload, timeout=timeout)
     r.raise_for_status()
     return {"ok": True, "ms": int((time.time() - t0) * 1000), "json": r.json()}

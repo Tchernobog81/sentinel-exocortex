@@ -245,8 +245,9 @@ export function readLastScan() {
 }
 
 export async function telemetry() {
-  const [mem, cpu, cpuTemp, graphics, fsSize, netConnsRaw, netStats] = await Promise.all([
-    si.mem(), si.currentLoad(), si.cpuTemperature(), si.graphics(), si.fsSize(), si.networkConnections(), si.networkStats(),
+  // v3.1.3 : plus de sonde cpuTemperature (Apple Silicon sans privilèges SMC -> pastille TEMP CPU supprimée)
+  const [mem, cpu, graphics, fsSize, netConnsRaw, netStats] = await Promise.all([
+    si.mem(), si.currentLoad(), si.graphics(), si.fsSize(), si.networkConnections(), si.networkStats(),
   ]);
   let netConns = netConnsRaw || [];
   if (netConns.length === 0) {
@@ -294,8 +295,11 @@ export async function telemetry() {
     }
     if (gpu.vram && gpu.vramUsed == null) gpu.uma = true; // mémoire unifiée: used non mesurable -> UMA
   }
-  // Température CPU : si pas de capteur SMC (VM), rester null -> le front affiche "n/a"
-  const cpuTempVal = (cpuTemp && cpuTemp.max != null) ? cpuTemp.max : null;
+  // v3.1.3 : modèle d'inférence ACTIF lu depuis le dernier cycle (scan_heartbeat.json),
+  // exposé tel quel au front (pastille "Démon d'inférence" = modèle en service uniquement).
+  let hb = {};
+  try { hb = JSON.parse(fs.readFileSync(path.join(ROOT, 'scan_heartbeat.json'), 'utf8')); } catch {}
+  const activeEngine = (hb.llm_backend === 'mlx-metal' ? 'MLX' : null) || (ollamaUp ? 'Ollama' : (exo ? 'Exo' : 'Aucun'));
   return {
     ts: new Date().toISOString(),
     last_scan: readLastScan(), // stamp du dernier cycle de l'agent de veille (boucle ~5 min)
@@ -303,14 +307,17 @@ export async function telemetry() {
     external_listeners: external.map(c => `${c.localAddress}:${c.localPort} (${c.protocol})`),
     open_ports: listeners.map(c => ({ port: c.localPort, addr: c.localAddress, proto: c.protocol, pid: c.pid })),
     mem: { used: mem.active, total: mem.total, pct: Math.round((mem.active / mem.total) * 100) },
-    cpu: { load: Math.round(cpuLoad * 10) / 10, temp: cpuTempVal, cores: cpu.cpus?.length || null },
+    cpu: { load: Math.round(cpuLoad * 10) / 10, cores: cpu.cpus?.length || null }, // plus de temp (pas de capteur SMC sans privilèges)
     gpu: { name: gpu.name || null, vram: gpu.vram || null, vramUsed: gpu.vramUsed ?? gpu.memoryUsed ?? null, uma: !!gpu.uma, temp: gpu.temperatureGpu || null },
     disk: (fsSize || []).map(d => ({ fs: d.fs, size: d.size, used: d.used, pct: Math.round(d.use) })),
     net: (netStats || [])[0] ? { rx: netStats[0].rx_bytes, tx: netStats[0].tx_bytes } : null,
     daemons: { ollama: { up: ollamaUp, url: OLLAMA_URL, models: ollamaModels }, exo: { up: !!exo, url: EXO_URL } },
     joules_per_action: joulesPerAction,
     joules_per_action_score: score,
-    active_engine: ollamaUp ? 'Ollama' : (exo ? 'Exo' : 'Aucun'),
+    active_engine: activeEngine,
+    active_model: hb.llm_model || null,   // modèle actuellement en service (dernier cycle)
+    llm_backend: hb.llm_backend || null,
+    llm_ms_avg: hb.llm_ms_avg ?? null,
   };
 }
 

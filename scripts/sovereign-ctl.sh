@@ -100,10 +100,14 @@ DAEMON_PIDFILE="$ROOT/.run/sentinel-daemon.pid"
 DAEMON_LOG="$ROOT/logs/sentinel-daemon.log"
 
 daemon_pid() {
-  local p
+  # v3.1.3 : pidfile UNIQUEMENT s'il est vivant (anti pidfile périmé), sinon pgrep réel
+  local p pf
   p="$(launchctl list 2>/dev/null | awk -v l="$DAEMON_LABEL" '$3==l{print $1}' | head -1)"
   [ -n "$p" ] && { echo "$p"; return; }
-  [ -f "$DAEMON_PIDFILE" ] && { cat "$DAEMON_PIDFILE" 2>/dev/null; return; }
+  if [ -f "$DAEMON_PIDFILE" ]; then
+    pf="$(cat "$DAEMON_PIDFILE" 2>/dev/null)"
+    if [ -n "$pf" ] && kill -0 "$pf" 2>/dev/null; then echo "$pf"; return; fi
+  fi
   pgrep -f "sentinel\.py" 2>/dev/null | head -1 || true
 }
 daemon_running() {
@@ -157,6 +161,18 @@ daemon_status() {
   else
     say "daemon: ARRÊTÉ"
   fi
+  # v3.1.3 : diagnostic TCC explicite — launchd refuse d'exécuter depuis /Volumes (exit 78 EX_CONFIG)
+  local lp78
+  lp78="$(launchctl list 2>/dev/null | awk -v l="$DAEMON_LABEL" '$3==l{print $2}' | head -1)"
+  if [ "$lp78" = "78" ] || { launchctl print "gui/$(id -u)/$DAEMON_LABEL" 2>&1 | grep -q "last exit status = 78"; }; then
+    say "TCC: launchd exit 78 (EX_CONFIG) sur /Volumes/$... — /bin/bash sans Accès complet au disque ; la boucle de session supervisée a pris le relais (pid $(daemon_pid))"
+  fi
+  # v3.1.3 : anti-doublon — un seul watchdog + un seul worker sentinel (pidfiles .run/*.pid + pgrep)
+  local n_watch n_work
+  n_watch="$(pgrep -fc 'watchdog|run-sentinel-daemon' 2>/dev/null || echo 0)"
+  n_work="$(pgrep -fc 'sentinel\.py' 2>/dev/null || echo 0)"
+  say "pidfiles .run: $(ls "$ROOT"/.run/*.pid 2>/dev/null | xargs -n1 basename 2>/dev/null | tr '\n' ' ')"
+  say "watchdogs actifs: $n_watch — workers sentinel actifs: $n_work $([ "$n_watch" -gt 1 ] && echo '⚠ DOUBLON WATCHDOG' || true)$([ "$n_work" -gt 1 ] && echo '⚠ DOUBLON WORKER' || echo '(OK, pas de doublon)')"
   if [ -f "$ROOT/scan_heartbeat.json" ]; then
     python3 - "$ROOT/scan_heartbeat.json" <<'PY' || true
 import json, sys, datetime
